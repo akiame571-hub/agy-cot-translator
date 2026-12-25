@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyChanges, emptyTimeline, mergePage, ordered, pageCandidates, PanelBinding, refinementMessage } from "../src/state.ts";
+import {
+  applyChanges, BrowseController, canAutoBrowse, emptyTimeline, mergePage, ordered, pageCandidates,
+  PanelBinding, refinementMessage,
+} from "../src/state.ts";
 
 const running = cid => ({ cid, title: "Conversation " + cid, runState: "RUN_STATE_RUNNING" });
 
@@ -131,6 +134,70 @@ test("one-click translation selects up to eight eligible visible items", () => {
   const eligible = Array.from({ length: 10 }, (_, i) => block(i + 10));
   assert.deepEqual(pageCandidates([...ineligible, ...eligible]), eligible.slice(0, 8));
   assert.equal(pageCandidates([block(1, { status: "ERROR" }), block(2, { status: "CANCELED" })]).length, 2);
+});
+
+test("only stable untranslated and still-queued cards can create viewport demand", () => {
+  assert.ok(canAutoBrowse(block(1)));
+  assert.ok(canAutoBrowse(block(2, { state: "queued" })));
+  assert.ok(canAutoBrowse(block(3, { state: "queued", zh: "原翻译" })));
+  for (const fields of [
+    { status: "ERROR" }, { status: "CANCELED" }, { status: "IN_PROGRESS" },
+    { pendingFull: true }, { truncated: true }, { state: "error" },
+    { state: "refined", zh: "校正" }, { state: "done", zh: "完成" }, { state: "fallback", zh: "回退" },
+  ]) assert.equal(canAutoBrowse(block(1, fields)), false);
+});
+
+test("only an armed viewport debounces new revisions and immediately drops old demand", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const snapshots = [];
+  const browse = new BrowseController(() => snapshots.push(browse.snapshot()));
+  browse.update([block(1)]);
+  t.mock.timers.tick(500);
+  assert.deepEqual(snapshots, []);
+  browse.arm();
+  browse.update([block(1), block(2)]);
+  t.mock.timers.tick(200);
+  browse.update([block(2), block(3)]);
+  t.mock.timers.tick(99);
+  assert.deepEqual(snapshots, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(browse.snapshot(), [{ id: "2", rev: "r1" }]);
+  browse.update([block(2, { state: "queued" }), block(3)]);
+  t.mock.timers.tick(200);
+  assert.deepEqual(browse.snapshot(), [{ id: "2", rev: "r1" }, { id: "3", rev: "r1" }]);
+  browse.update([block(2, { state: "done", zh: "好" }), block(3, { rev: "r2" })]);
+  assert.deepEqual(snapshots.at(-1), []);
+  t.mock.timers.tick(300);
+  assert.deepEqual(snapshots.at(-1), [{ id: "3", rev: "r2" }]);
+  browse.update([]);
+  assert.deepEqual(snapshots.at(-1), []);
+});
+
+test("six retained requests take precedence over newly visible cards and clear disarms timers", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const snapshots = [];
+  const browse = new BrowseController(() => snapshots.push(browse.snapshot()));
+  const rows = Array.from({ length: 9 }, (_, i) => block(i));
+  browse.arm();
+  browse.update(rows);
+  t.mock.timers.tick(300);
+  const ids = () => browse.snapshot().map(b => b.id);
+  assert.deepEqual(ids(), ["0", "1", "2", "3", "4", "5"]);
+  browse.update(rows.slice().reverse());
+  t.mock.timers.tick(500);
+  assert.deepEqual(ids(), ["0", "1", "2", "3", "4", "5"]);
+  browse.update(rows.slice(1));
+  assert.deepEqual(ids(), ["1", "2", "3", "4", "5"]);
+  t.mock.timers.tick(300);
+  assert.deepEqual(ids(), ["1", "2", "3", "4", "5", "6"]);
+  browse.update(rows.slice(5));
+  browse.clear();
+  const count = snapshots.length;
+  browse.update(rows);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(ids(), []);
+  assert.equal(snapshots.length, count);
+  assert.ok(snapshots.every(snapshot => snapshot.length <= 6));
 });
 
 test("AI refinement sends an isolated exact source with an unambiguous outer fence", () => {

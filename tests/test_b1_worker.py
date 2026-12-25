@@ -11,7 +11,9 @@ import pytest
 from cot_translator import win32_native as native
 from cot_translator.cache import cache_key
 from cot_translator.worker import Decoder, _clean
-from cot_translator.worker_manager import Tag, WorkerManager, WorkerProcess
+from cot_translator.worker_manager import (
+    PRIORITY_BROWSE, PRIORITY_EXPLICIT, PRIORITY_LIVE, Tag, WorkerManager, WorkerProcess,
+)
 
 PILOT = Path("models/pilot_lr2e5/opus-mt-en-zh-cot-ct2-int8")
 real = pytest.mark.skipif(
@@ -163,6 +165,111 @@ def wait_until(predicate, timeout=8):
     while not predicate():
         assert time.monotonic() - start < timeout
         time.sleep(0.02)
+
+
+@pytest.fixture
+def scheduler(monkeypatch):
+    starting, loaded = threading.Event(), threading.Event()
+    decoding, release = threading.Event(), threading.Event()
+    calls = []
+
+    class FakeWorker:
+        def __init__(self, cancel):
+            self.pid = None
+            self.proc = SimpleNamespace(poll=lambda: None)
+
+        def start(self, *args):
+            starting.set()
+            assert loaded.wait(5)
+            return {"compute_type": "int8"}
+
+        def translate(self, work):
+            calls.append(work.masked)
+            decoding.set()
+            assert release.wait(5)
+            return {"masked_zh": work.masked, "attempt": len(calls)}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("cot_translator.worker_manager.WorkerProcess", FakeWorker)
+    manager = WorkerManager(PILOT, capacity=8)
+
+    def submit(text, priority=PRIORITY_LIVE, tag=None):
+        return manager.submit(cache_key(text, "fp", 2), text, {}, tag or Tag(1, text, "r"),
+                              priority=priority)
+
+    try:
+        yield SimpleNamespace(manager=manager, submit=submit, calls=calls, starting=starting, loaded=loaded,
+                              decoding=decoding, release=release)
+    finally:
+        loaded.set()
+        release.set()
+        manager.close()
+
+
+def test_cancel_during_startup_skips_decode_and_accepts_next_request(scheduler):
+    s = scheduler
+    assert s.submit("gone") and s.starting.wait(5)
+    s.manager.invalidate(Tag(1, "gone", "r"))
+    assert s.submit("next")
+    s.loaded.set()
+    s.release.set()
+    assert s.manager.completed.get(timeout=5).tags == {Tag(1, "next", "r")}
+    assert s.calls == ["next"]
+
+
+def test_new_live_work_preempts_history_while_model_is_loading(scheduler):
+    s = scheduler
+    assert s.submit("history", PRIORITY_BROWSE) and s.starting.wait(5)
+    assert s.submit("live")
+    s.loaded.set()
+    s.release.set()
+    assert s.manager.completed.get(timeout=5).result["masked_zh"] == "live"
+    assert s.manager.completed.get(timeout=5).result["masked_zh"] == "history"
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_restarted_same_revision_cannot_join_its_old_decode(scheduler, shared):
+    s = scheduler
+    old, new = Tag(1, "a", "r", 1), Tag(1, "a", "r", 2)
+    s.loaded.set()
+    assert s.submit("same", tag=old) and s.decoding.wait(5)
+    if shared:
+        assert s.submit("same", tag=Tag(1, "other", "r"))
+    s.manager.invalidate(old)
+    assert s.submit("same", tag=new)
+    s.release.set()
+    if shared:
+        assert s.manager.completed.get(timeout=5).tags == {Tag(1, "other", "r")}
+    completion = s.manager.completed.get(timeout=5)
+    assert completion.tags == {new} and completion.result["attempt"] == 2
+    assert s.calls == ["same", "same"]
+
+
+def test_per_tag_promotion_demotion_newest_live_and_reserved_capacity(scheduler):
+    s = scheduler
+    s.loaded.set()
+    assert s.submit("running") and s.decoding.wait(5)
+    for index in range(4):
+        assert s.submit(f"browse{index}", PRIORITY_BROWSE)
+    assert not s.submit("overflow", PRIORITY_BROWSE)
+    manual, live = Tag(1, "manual", "r"), Tag(1, "live", "r")
+    assert s.submit("browse1", PRIORITY_EXPLICIT, manual)
+    assert s.submit("browse1", PRIORITY_LIVE, live)
+    assert s.submit("browse3", PRIORITY_LIVE, Tag(1, "promoted", "r"))
+    s.manager.invalidate(manual)
+    s.manager.invalidate(live)
+    assert s.submit("old")
+    assert s.submit("manual1", PRIORITY_EXPLICIT)
+    assert s.submit("new")
+    assert s.submit("manual2", PRIORITY_EXPLICIT)
+    s.release.set()
+    results = [s.manager.completed.get(timeout=5) for _ in range(9)]
+    assert s.calls == ["running", "manual1", "manual2", "new", "old", "browse3",
+                       "browse0", "browse1", "browse2"]
+    assert len(results[5].tags) == 2
+    assert results[7].tags == {Tag(1, "browse1", "r")}
 
 
 def test_bounded_decode_missing_eos_local_retries_and_parent_tag_reassembly():

@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
@@ -39,6 +40,7 @@ class SegmentCache:
         self.lock = threading.Lock()
         self.max_rows = max_rows
         self.hits = self.misses = 0
+        self.write_version = 0
         self._refinement_revision = 0
         self.db = sqlite3.connect(data_dir / "cache.sqlite3", check_same_thread=False)
         try:
@@ -75,6 +77,31 @@ class SegmentCache:
             self.db.close()
             raise
 
+    def data_version(self) -> int:
+        with self.lock:
+            return self.db.execute("PRAGMA data_version").fetchone()[0]
+
+    def peek_many(self, keys: Iterable[CacheKey]) -> dict[CacheKey, dict]:
+        """Read without taking a writer lock or counting display as cache use."""
+        unique = list(dict.fromkeys(keys))
+        results = {}
+        with self.lock:
+            # Stay below SQLite's legacy 999-parameter limit.
+            for start in range(0, len(unique), 190):
+                batch = unique[start:start + 190]
+                values = ",".join(["(?,?,?,?,?)"] * len(batch))
+                rows = self.db.execute(f"""
+                    WITH wanted(src_sha256, model_fp, preprocess_ver, policy_ver, beam_mode)
+                    AS (VALUES {values})
+                    SELECT wanted.*, masked_zh, beam_used FROM wanted
+                    JOIN segment_cache USING (src_sha256, model_fp, preprocess_ver, policy_ver, beam_mode)
+                """, [value for key in batch for value in key])
+                for row in rows:
+                    results[CacheKey(*row[:5])] = {
+                        "masked_zh": row[5], "beam_used": row[6], "fallbacks": 0, "ms": 0,
+                    }
+        return results
+
     def get(self, key: CacheKey) -> dict | None:
         with self.lock, self.db:
             row = self.db.execute(
@@ -110,6 +137,7 @@ class SegmentCache:
                         SELECT rowid FROM segment_cache ORDER BY last_used_at LIMIT ?
                     )
                 """, (batch,))
+            self.write_version += 1
 
     def _rows(self):
         return self.db.execute("SELECT count(*) FROM segment_cache").fetchone()[0]
@@ -133,13 +161,14 @@ class SegmentCache:
         eligible = save_for_finetune and not cid.casefold().startswith(HOLDOUT_PREFIXES)
         cid_hash = hashlib.sha256(cid.encode()).hexdigest()
         with self.lock, self.db:
-            self._refinement_revision += 1
             now = time.time_ns()
-            self.db.execute("""
+            now, = self.db.execute("""
                 INSERT INTO refined_blocks VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(cid, block_id, rev) DO UPDATE SET
-                    zh=excluded.zh, source_tag=excluded.source_tag, created_at=excluded.created_at
-            """, (cid, block_id, rev, refined_zh, source_tag, now))
+                    zh=excluded.zh, source_tag=excluded.source_tag,
+                    created_at=max(created_at+1, excluded.created_at)
+                RETURNING created_at
+            """, (cid, block_id, rev, refined_zh, source_tag, now)).fetchone()
             if eligible:
                 self.db.execute("""
                     INSERT INTO feedback_pairs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -147,18 +176,24 @@ class SegmentCache:
                         refined_zh=excluded.refined_zh, updated_at=excluded.updated_at,
                         source_tag=excluded.source_tag, nmt_zh=coalesce(excluded.nmt_zh, feedback_pairs.nmt_zh)
                 """, (block_id, rev, cid_hash, domain, src_en, nmt_zh, refined_zh, source_tag, now, now))
+            self.write_version += 1
+            self._refinement_revision += 1
         return {"zh": refined_zh, "sourceTag": source_tag, "createdAt": now}
 
-    def clear_refined(self, cid: str, block_id: str, rev: str):
+    def clear_refined(self, cid: str, block_id: str, rev: str, *, expected_version: int | None = None):
+        query = "DELETE FROM refined_blocks WHERE cid=? AND block_id=? AND rev=?"
+        params = (cid, block_id, rev)
+        if expected_version is not None:
+            query += " AND created_at=?"
+            params += (expected_version,)
         with self.lock, self.db:
-            self.db.execute("DELETE FROM refined_blocks WHERE cid=? AND block_id=? AND rev=?",
-                            (cid, block_id, rev))
+            self.db.execute(query, params)
+            self.write_version += 1
             self._refinement_revision += 1
 
     def refinement_version(self):
         # PRAGMA data_version advances on writes made by other MCP processes.
-        with self.lock:
-            return self._refinement_revision, self.db.execute("PRAGMA data_version").fetchone()[0]
+        return self._refinement_revision, self.data_version()
 
     def list_feedback(self, limit=None) -> list[dict]:
         if limit is not None and (type(limit) is not int or limit < 0):

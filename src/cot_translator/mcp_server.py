@@ -14,6 +14,7 @@ import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 
 from .cache import CacheKey, RevisionConflict, SegmentCache, SettingsStore, cache_key
@@ -23,7 +24,11 @@ from .protect import verify_placeholders
 from .runtime_text import RuntimeSegment, segment
 from .transcript import DEFAULT_BRAIN_DIR, ConversationTracker, TranscriptReader
 from .win32_native import get_process_memory
-from .worker_manager import Tag, WorkerManager
+from .worker_manager import (
+    PRIORITY_BROWSE, PRIORITY_EXPLICIT, PRIORITY_LIVE, Tag, WorkerManager, scheduling_key,
+)
+
+PRIORITIES = {"explicit": PRIORITY_EXPLICIT, "live": PRIORITY_LIVE, "browse": PRIORITY_BROWSE}
 
 VERSION = "0.1.0"
 PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
@@ -64,6 +69,9 @@ TOOLS = [
                    "includeSubagents": BOOL})),
     _tool("cot_poll", "获取可见思维块和翻译状态。",
           _schema({"viewId": STRING, "cid": STRING, "follow": BOOL, "cursor": STRING,
+                   "active": {**BOOL, "default": True},
+                   "browse": {"type": "array", "minItems": 0, "maxItems": 6,
+                              "items": _schema({"id": STRING, "rev": STRING}, "id", "rev")},
                    "before": STRING, "limit": LIMIT}, "viewId")),
     _tool("cot_translate", "翻译指定版本的思维块。",
           _schema({"viewId": STRING, "cid": STRING, "beam": BEAM, "force": BOOL,
@@ -129,6 +137,16 @@ def _validate(value, schema):
 @dataclass
 class View:
     cid: str | None = None
+    active: bool = False
+    baseline_cid: str | None = None
+    baseline_generation: int = -1
+    baseline_offset: int | None = None
+    live_offset: int = 0
+    in_progress_watch: set[tuple[int, str]] = field(default_factory=set)
+    deferred_live: dict[str, int] = field(default_factory=dict)
+    auto_armed: bool = False
+    browse_ids: set[str] = field(default_factory=set)
+    requested_history: set[str] = field(default_factory=set)
     pinned_cid: str | None = None
     candidate_cid: str | None = None
     candidate_since: float = 0
@@ -137,6 +155,58 @@ class View:
     seen: dict = field(default_factory=dict)
     refinement_version: tuple | None = None
     touched: float = field(default_factory=time.monotonic)
+
+    def is_active(self, now):
+        return self.active and now - self.touched <= 10.0
+
+    def remember(self, identity):
+        if identity not in self.requested_history and len(self.requested_history) >= 128:
+            # Delivered queued cards are also tracked via seen.
+            self.requested_history.pop()
+        self.requested_history.add(identity)
+
+    def activate(self, reader, auto, offset, *, keep_progress=False):
+        self.baseline_cid = self.cid
+        self.baseline_generation = reader.tail.generation if reader else 0
+        self.baseline_offset = self.live_offset = offset
+        self.auto_armed = auto
+        self.deferred_live.clear()
+        if not keep_progress:
+            self.in_progress_watch.clear()
+        if reader and auto:
+            self.observe_progress(reader.blocks.values())
+
+    def observe_progress(self, blocks):
+        self.in_progress_watch.update((b.source_end_offset, b.id) for b in blocks if b.status == "IN_PROGRESS")
+        if len(self.in_progress_watch) > 32:
+            self.in_progress_watch = set(sorted(self.in_progress_watch)[-32:])
+
+    def live_candidates(self, reader, orders):
+        # Other views and history requests can advance this shared reader.
+        # Consume each new byte range only after this view finishes catch-up.
+        ids = set(self.deferred_live)
+        ids.update(identity for _, identity in self.in_progress_watch)
+        for block in reversed(reader.blocks.values()):
+            if block.source_end_offset <= self.live_offset:
+                break
+            ids.add(block.id)
+        self.live_offset = max(self.live_offset, reader.tail.committed_offset)
+        ready = []
+        blocks = (reader.blocks[i] for i in ids if i in reader.blocks)
+        # Allocate in source order. Waiting for capacity or full text must
+        # never promote an older thought ahead of newer live subscribers.
+        for block in sorted(blocks, key=lambda b: b.source_end_offset):
+            order = self.deferred_live.pop(block.id, None)
+            if block.status != "DONE":
+                continue
+            order = order or next(orders)
+            if block.truncated or block.pending_full:
+                self.deferred_live[block.id] = order
+            else:
+                ready.append((order, block))
+        self.in_progress_watch = {(offset, i) for offset, i in self.in_progress_watch
+                                  if i in reader.blocks and reader.blocks[i].status == "IN_PROGRESS"}
+        return sorted(ready, key=lambda pair: pair[0], reverse=True)
 
     def resolve_cid(self, tracker: ConversationTracker, cid: str | None, follow: bool) -> str | None:
         if cid or self.pinned_cid is None:
@@ -158,12 +228,15 @@ class View:
 @dataclass
 class Translation:
     tag: Tag
+    cid: str
+    origin: str
+    order_key: int
+    view_ids: set[str]
     parts: list[RuntimeSegment]
     keys: list[CacheKey | None]
-    explicit: bool
     requested_beam: int
     provisional: bool
-    forced: bool = False
+    replaced_refinement_version: int | None = None
     results: dict = field(default_factory=dict)
     submitted: set = field(default_factory=set)
     state: str = "queued"
@@ -171,6 +244,14 @@ class Translation:
     beam: int | None = None
     fallbacks: int = 0
     ms: float = 0
+
+    @property
+    def priority(self):
+        return PRIORITIES[self.origin]
+
+    @property
+    def incarnation(self):
+        return self.tag.incarnation
 
     def finish(self):
         if any(key and key not in self.results for key in self.keys):
@@ -205,6 +286,9 @@ class App:
         self.readers = OrderedDict()
         self.views = {}
         self.translations = {}
+        self._orders = count(1)
+        self._hydration = OrderedDict()
+        self._hydration_version = None
         self.sequence = 0
         self.models, self.selection, self.fp = self._discover(self.settings["modelSelection"])
         self.manager = WorkerManager(self.selection.model.path if self.selection.model else None,
@@ -227,6 +311,7 @@ class App:
         if force or (selected.model, fp) != (self.selection.model, self.fp):
             self.manager.switch_model(selected.model.path if selected.model else None)
             self.translations.clear()
+            self._rebase_views()
             self.sequence += 1
         self.models, self.selection, self.fp = models, selected, fp
 
@@ -234,6 +319,42 @@ class App:
         previous = self.translations.pop(identity, None)
         if previous and previous.state == "queued":
             self.manager.invalidate(previous.tag)
+
+    def _rebase_views(self):
+        now = time.monotonic()
+        for view in self.views.values():
+            view.browse_ids.clear()
+            view.auto_armed = False
+            if not view.is_active(now) or not self.settings["autoTranslate"]:
+                continue
+            reader = self.readers.get(view.cid)
+            try:
+                offset = reader.file_size() if reader else 0
+            except OSError:
+                # Retry with the next successfully opened stream.
+                view.baseline_offset = None
+                continue
+            view.activate(reader, True, offset)
+
+    def _prune_inactive_work(self, now):
+        watchers = {}
+        browsing = {}
+        for view_id, view in self.views.items():
+            if view.is_active(now) and view.cid:
+                watchers.setdefault(view.cid, set()).add(view_id)
+                for identity in view.browse_ids:
+                    browsing.setdefault((view.cid, identity), set()).add(view_id)
+        for identity, item in list(self.translations.items()):
+            if item.state != "queued":
+                continue
+            if item.origin == "browse":
+                demand = browsing.get((item.cid, identity))
+            else:
+                demand = watchers.get(item.cid)
+            if not demand or (item.origin != "explicit" and not self.settings["autoTranslate"]):
+                self._drop(identity)
+            else:
+                item.view_ids = demand.copy()
 
     def _reader(self, cid, *, wait_for_log=False):
         if cid not in self.tracker.scan():
@@ -243,32 +364,51 @@ class App:
             if cid not in self.tracker.scan(force=True):
                 raise ValueError("Unknown conversation")
         if cid not in self.readers:
-            if len(self.readers) >= 4:
-                _, old = self.readers.popitem(last=False)
+            now = time.monotonic()
+            watched = {v.cid for v in self.views.values() if v.is_active(now)}
+            for old_cid in list(self.readers):
+                if len(self.readers) < 4:
+                    break
+                if old_cid in watched:
+                    continue
+                old = self.readers.pop(old_cid)
                 for identity in old.blocks:
                     self._drop(identity)
             self.readers[cid] = TranscriptReader(self.tracker.brain_dir, cid)
         self.readers.move_to_end(cid)
         reader = self.readers[cid]
         previous = reader.blocks
-        for block in reader.poll():
+        changes = reader.poll()
+        for block in changes:
             translation = self.translations.get(block.id)
             if translation and translation.tag.rev != block.rev:
                 self._drop(block.id)
         if previous is not reader.blocks:
             for identity in previous:
                 self._drop(identity)
+        if changes:
+            for view in self.views.values():
+                if view.active and view.cid == cid and view.auto_armed:
+                    view.observe_progress(changes)
         return reader
 
     def _schedule(self, item):
         for part, key in zip(item.parts, item.keys):
             if key is None or key in item.results or key in item.submitted:
                 continue
-            if not self.manager.submit(key, part.masked, part.mapping, item.tag, explicit=item.explicit):
+            if not self.manager.submit(key, part.masked, part.mapping, item.tag,
+                                       priority=item.priority, order_key=item.order_key):
                 break
             item.submitted.add(key)
 
-    def _start(self, block, beam, *, explicit=False, force=False):
+    def _finish(self, item):
+        item.finish()
+        if item.state == "done" and item.replaced_refinement_version is not None:
+            self.cache.clear_refined(item.cid, item.tag.block_id, item.tag.rev,
+                                     expected_version=item.replaced_refinement_version)
+
+    def _start(self, block, beam, *, view_id, origin, order_key=None, force=False, refined=None):
+        explicit = origin == "explicit"
         incomplete = block.truncated or block.pending_full
         provisional = block.status != "DONE" or incomplete
         if explicit:
@@ -279,28 +419,35 @@ class App:
         existing = self.translations.get(block.id)
         if existing and not force and (not explicit or existing.requested_beam == beam):
             if existing.state == "queued":
-                if explicit and not existing.explicit:
-                    existing.explicit = True
-                    existing.submitted.clear()
-                    self._schedule(existing)
+                existing.view_ids.add(view_id)
+                if PRIORITIES[origin] < existing.priority:
+                    existing.origin = origin
+                    existing.order_key = order_key or next(self._orders)
+                    self.manager.reprioritize(existing.tag, existing.priority, existing.order_key)
                 return "accepted"
             if existing.state == "done" or not explicit:
                 return "cached" if existing.zh is not None else "busy"
         if not self.fp:
             return "busy"
-        if sum(t.state == "queued" for t in self.translations.values()) >= (64 if explicit else 56):
+        queued = [t for t in self.translations.values() if t.state == "queued" and t is not existing]
+        if len(queued) >= (64 if explicit else 56):
+            return "busy"
+        if origin == "browse" and sum(t.origin == "browse" for t in queued) >= 24:
             return "busy"
         self._drop(block.id)
         parts = segment(block.en)
         keys = [None if p.skip_inference else cache_key(p.masked, self.fp, beam) for p in parts]
-        item = Translation(Tag(self.manager.model_generation, block.id, block.rev), parts, keys,
-                           explicit, beam, provisional=provisional, forced=force)
+        incarnation = next(self._orders)
+        tag = Tag(self.manager.model_generation, block.id, block.rev, incarnation)
+        item = Translation(tag, self.views[view_id].cid, origin, order_key or incarnation, {view_id},
+                           parts, keys, beam, provisional,
+                           replaced_refinement_version=refined["createdAt"] if force and refined else None)
         self.translations[block.id] = item
         if not force:
             for key in dict.fromkeys(keys):
                 if key and (result := self.cache.get(key)):
                     item.results[key] = result
-        item.finish()
+        self._finish(item)
         if item.zh is not None:
             self.sequence += 1
             return "cached"
@@ -310,8 +457,9 @@ class App:
     def tick(self):
         now = time.monotonic()
         for key, view in list(self.views.items()):
-            if now - view.touched > 600:
+            if now - view.touched > 10.0:
                 del self.views[key]
+        self._prune_inactive_work(now)
         if self.scan and self.scan.done():
             self._update_model(self.scan.result())
             self.scan = None
@@ -338,10 +486,10 @@ class App:
                         # A deduplicated result may also have a stable DONE waiter.
                         stored = not item.provisional
                     item.results[key] = result
-                    item.finish()
+                    self._finish(item)
                 self.sequence += 1
         queued = [item for item in self.translations.values() if item.state == "queued"]
-        for item in sorted(queued, key=lambda t: not t.explicit):
+        for item in sorted(queued, key=lambda t: scheduling_key(t.priority, t.order_key)):
             self._schedule(item)
 
     def _public(self):
@@ -379,8 +527,44 @@ class App:
         return {"conversations": page, "cursor": cursor, "hasMore": cursor is not None,
                 "suggestedCid": self.tracker.latest_top()}
 
-    def _change(self, cid, block):
-        refined = self.cache.get_refined(cid, block.id, block.rev)
+    def _hydrate(self, blocks, refined, version):
+        """Batch the window's cache lookups, including off-page watched cards."""
+        if not self.fp:
+            return {}
+        if version != self._hydration_version:
+            self._hydration.clear()
+            self._hydration_version = version
+        beam = self.settings["beamMode"]
+        hydrated = {}
+        missing = {}
+        for block in blocks:
+            if block.id in self.translations or block.id in refined:
+                continue
+            memo = (block.id, block.rev, self.fp, beam)
+            if memo in self._hydration:
+                self._hydration.move_to_end(memo)
+                if self._hydration[memo] is not None:
+                    hydrated[block.id] = self._hydration[memo]
+                continue
+            parts = segment(block.en)
+            keys = [None if p.skip_inference else cache_key(p.masked, self.fp, beam) for p in parts]
+            missing[memo] = (parts, keys)
+        if not missing:
+            return hydrated
+        hits = self.cache.peek_many(key for _, keys in missing.values() for key in keys if key)
+        for memo, (parts, keys) in missing.items():
+            result = None
+            if any(keys) and all(key is None or key in hits for key in keys):
+                text = "".join(p.render(hits[k]["masked_zh"]) if k else p.render()
+                               for p, k in zip(parts, keys))
+                result = (text, max(hits[k]["beam_used"] for k in keys if k))
+                hydrated[memo[0]] = result
+            self._hydration[memo] = result
+            if len(self._hydration) > 512:
+                self._hydration.popitem(last=False)
+        return hydrated
+
+    def _change(self, block, refined=None, hydrated=None):
         item = self.translations.get(block.id)
         change = {
             "op": "upsert", "id": block.id, "rev": block.rev, "step": block.step_index,
@@ -390,7 +574,10 @@ class App:
             "beamUsed": item.beam if item else None, "fallbacks": item.fallbacks if item else 0,
             "ms": round(item.ms, 2) if item else 0,
         }
-        if refined and not (item and item.forced and item.state == "queued"):
+        if hydrated and not item:
+            change.update(zh=hydrated[0], state="done", beamUsed=hydrated[1])
+        if refined and not (item and item.state == "queued"
+                            and item.replaced_refinement_version == refined["createdAt"]):
             change.update(zh=refined["zh"], state="refined", refinedBy=refined["sourceTag"],
                           fallbacks=0, beamUsed=None, ms=0)
         return change
@@ -436,34 +623,101 @@ class App:
                 "sourceTag": refined["sourceTag"], "feedbackCount": self.cache.feedback_count(),
                 "codeSpanWarning": _fence_count(block.en) != _fence_count(zh)}
 
+    def _prepare_window(self, args, reader, window, now):
+        view_id = args["viewId"]
+        view = self.views[view_id]
+        blocks = reader.blocks if reader else {}
+        auto = self.settings["autoTranslate"] and reader is not None
+        dispatch = auto and not reader.has_more and not args.get("before")
+        live = view.live_candidates(reader, self._orders) if dispatch else []
+        browse = {}
+        if auto:
+            for request in args.get("browse", []):
+                block = blocks.get(request["id"])
+                if (block and block.rev == request["rev"] and block.status == "DONE"
+                        and not block.truncated and not block.pending_full):
+                    browse[block.id] = block
+                    view.remember(block.id)
+
+        # Keep the page first so watched completions cannot change its anchor.
+        version = self.cache.refinement_version()
+        watch = dict.fromkeys(reversed(window))
+        watch.update(dict.fromkeys(browse))
+        for identity in view.requested_history:
+            if identity in blocks:
+                watch[identity] = None
+        for identity, signature in view.seen.items():
+            if identity in blocks and (signature[2] == "queued" or version != view.refinement_version):
+                watch[identity] = None
+        candidates = dict.fromkeys(watch)
+        candidates.update((b.id, None) for _, b in live)
+        refined = {}
+        for identity in candidates:
+            result = self.cache.get_refined(view.cid, identity, blocks[identity].rev)
+            if result:
+                refined[identity] = result
+        view.browse_ids = browse.keys() - refined.keys()
+        self._prune_inactive_work(now)
+        hydrated = self._hydrate((blocks[i] for i in candidates), refined, (self.cache.write_version, version[1]))
+        view.browse_ids.difference_update(hydrated)
+        if dispatch:
+            beam = self.settings["beamMode"]
+            for order, block in live:
+                if block.id in refined or block.id in hydrated:
+                    continue
+                outcome = self._start(block, beam, view_id=view_id, origin="live", order_key=order)
+                if outcome == "busy" and self.fp and block.id not in self.translations:
+                    view.deferred_live[block.id] = order
+            for identity, block in browse.items():
+                if identity in view.browse_ids and identity not in hydrated:
+                    self._start(block, beam, view_id=view_id, origin="browse")
+        return watch, version, refined, hydrated
+
     def poll(self, args):
+        now = time.monotonic()
         view = self.views.setdefault(args["viewId"], View())
-        view.touched = time.monotonic()
+        was_active = view.is_active(now)
+        if not args.get("active", True) or (view.active and not was_active):
+            view.active = False
+            view.browse_ids.clear()
+            self._prune_inactive_work(now)
+        view.touched = now
+        if not args.get("active", True):
+            return {"active": False, "cid": view.cid, "changes": []}
         follow = args.get("follow", self.settings["autoFollow"])
         cid = view.resolve_cid(self.tracker, args.get("cid"), follow)
+        switched = cid != view.cid
+        view.cid, view.active = cid, True
+        if switched:
+            view.browse_ids.clear()
+            self._prune_inactive_work(now)
         reader = self._reader(cid, wait_for_log=True) if cid else None
         generation = reader.tail.generation if reader else 0
         offset = reader.tail.committed_offset if reader else 0
-        reset = (cid != view.cid or generation != view.generation or not view.cursor
+        auto = self.settings["autoTranslate"]
+        if (not was_active or cid != view.baseline_cid or generation != view.baseline_generation
+                or view.baseline_offset is None or auto != view.auto_armed):
+            # Tail.file_size is sampled when the stream opens, before the first
+            # bounded read. A panel waiting for its first file starts at byte 0.
+            keep = was_active and not switched and auto and view.auto_armed
+            view.activate(reader, auto, reader.tail.file_size if reader else 0, keep_progress=keep)
+        if switched or generation != view.generation:
+            view.requested_history.clear()
+        reset = (switched or generation != view.generation or not view.cursor
                  or args.get("cursor") != view.cursor)
         blocks = reader.blocks if reader else {}
         removed = [{"op": "remove", "id": i, "rev": old[0]} for i, old in view.seen.items()
-                   if cid == view.cid and i not in blocks]
+                   if not switched and i not in blocks]
         if reset:
             view.seen.clear()
-        view.cid, view.generation = cid, generation
+        view.generation = generation
         ids = list(blocks)
         end = len(ids)
         if args.get("before") in blocks:
             end = ids.index(args["before"])
         start = max(0, end - args.get("limit", 24))
         window = ids[start:end]
-        refinement_version = self.cache.refinement_version()
-        if self.settings["autoTranslate"]:
-            for identity in reversed(window):
-                block = blocks[identity]
-                if not self.cache.get_refined(cid, identity, block.rev):
-                    self._start(block, self.settings["beamMode"])
+        watch, refinement_version, refined, hydrated = self._prepare_window(args, reader, window, now)
         worker = self.manager.status()
         catching_up = bool(reader and reader.has_more)
         next_poll_ms = 300 if worker["state"] in ("starting", "busy") else 900
@@ -486,17 +740,13 @@ class App:
             view.seen.pop(removal["id"], None)
         upserts = []
         before = window[0] if window else None
-        # Completions on pages previously fetched with "before" remain visible
-        # even after the view resumes polling the latest page.
-        watch = dict.fromkeys(reversed(window))
-        for identity, signature in view.seen.items():
-            if identity in blocks and (signature[2] == "queued" or refinement_version != view.refinement_version):
-                watch[identity] = None
         for index, identity in enumerate(watch):
-            change = self._change(cid, blocks[identity])
+            change = self._change(blocks[identity], refined.get(identity), hydrated.get(identity))
             signature = (change["rev"], change["status"], change["state"], change["pendingFull"],
                          change["zh"], change["beamUsed"], change["ms"], change.get("refinedBy"))
             if signature == view.seen.get(identity):
+                if change["state"] != "queued":
+                    view.requested_history.discard(identity)
                 continue
             cost = len(_encode(change)) + 1
             if cost > budget:
@@ -516,6 +766,8 @@ class App:
                     break
             upserts.append(change)
             view.seen[identity] = signature
+            if change["state"] != "queued":
+                view.requested_history.discard(identity)
             budget -= cost
         else:
             view.refinement_version = refinement_version
@@ -525,25 +777,29 @@ class App:
         return data
 
     def translate(self, args):
-        reader = self._reader(args["cid"])
         counts = {"accepted": 0, "cached": 0, "stale": 0, "busy": 0, "results": []}
+        view = self.views.get(args["viewId"])
+        if not view or not view.is_active(time.monotonic()) or view.cid != args["cid"]:
+            counts["stale"] = len(args["blocks"])
+            return counts
+        reader = self._reader(args["cid"], wait_for_log=True)
         for request in args["blocks"]:
-            block = reader.blocks.get(request["id"])
+            block = reader.blocks.get(request["id"]) if reader else None
             if not block or block.rev != request["rev"]:
                 counts["stale"] += 1
                 continue
             force = args.get("force", False)
-            if not force and self.cache.get_refined(reader.cid, block.id, block.rev):
+            refined = self.cache.get_refined(reader.cid, block.id, block.rev)
+            if not force and refined:
                 outcome = "cached"
             else:
                 outcome = self._start(block, args.get("beam", self.settings["beamMode"]),
-                                      explicit=True, force=force)
-            if force and outcome in ("accepted", "cached"):
-                self.cache.clear_refined(reader.cid, block.id, block.rev)
-                self.sequence += 1
+                                      view_id=args["viewId"], origin="explicit", force=force, refined=refined)
+            if outcome in ("accepted", "cached"):
+                view.remember(block.id)
             counts[outcome] += 1
             if outcome == "cached":
-                counts["results"].append(self._change(reader.cid, block))
+                counts["results"].append(self._change(block, self.cache.get_refined(reader.cid, block.id, block.rev)))
         return counts
 
     def update_settings(self, args):
@@ -556,11 +812,11 @@ class App:
         elif previous["beamMode"] != self.settings["beamMode"]:
             for identity in list(self.translations):
                 self._drop(identity)
+            self._rebase_views()
             self.sequence += 1
-        elif previous["autoTranslate"] and not self.settings["autoTranslate"]:
-            for identity, item in list(self.translations.items()):
-                if item.state == "queued" and not item.explicit:
-                    self._drop(identity)
+        elif previous["autoTranslate"] != self.settings["autoTranslate"]:
+            self._rebase_views()
+            self._prune_inactive_work(time.monotonic())
             self.sequence += 1
         return self._public()
 

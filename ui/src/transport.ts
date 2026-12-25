@@ -47,34 +47,39 @@ export class PollLoop {
   }
 
   refresh(): Promise<void> {
-    if (!this.active) return Promise.resolve();
+    if (!this.active || this.hidden()) return Promise.resolve();
     const done = new Promise<void>(resolve => this.waiters.push(resolve));
     if (!this.busy) this.schedule(0);
     return done;
   }
 
   visibilityChanged() {
-    if (!this.hidden()) void this.refresh();
-    else if (!this.busy && !this.waiters.length) this.schedule(4000);
+    if (this.hidden()) {
+      clearTimeout(this.timer);
+      this.waiters.splice(0).forEach(resolve => resolve());
+    } else {
+      void this.refresh();
+    }
   }
 
   private schedule(delay: number) {
     clearTimeout(this.timer);
-    if (this.active) this.timer = setTimeout(() => this.tick(), delay);
+    if (this.active && !this.hidden()) this.timer = setTimeout(() => this.tick(), delay);
   }
 
   private async tick() {
+    if (!this.active || this.hidden()) return;
     const waiting = this.waiters.splice(0);
     this.busy = true;
     let delay = 2000;
     try {
       delay = await this.poll();
     } catch (error) {
-      this.onError(error);
+      if (this.active && !this.hidden()) this.onError(error);
     } finally {
       this.busy = false;
       waiting.forEach(resolve => resolve());
-      this.schedule(this.waiters.length ? 0 : this.hidden() ? 4000 : delay);
+      this.schedule(this.waiters.length ? 0 : delay);
     }
   }
 }

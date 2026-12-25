@@ -154,3 +154,64 @@ export function pageCandidates(visible: Block[]): Block[] {
   return visible.filter(block => canTranslate(block) && block.zh === null &&
     !block.pendingFull && !block.truncated).slice(0, 8);
 }
+
+export function canAutoBrowse(block: Block): boolean {
+  return block.status === "DONE" && !block.truncated && !block.pendingFull &&
+    block.state !== "error" && (block.zh === null || block.state === "queued");
+}
+
+export class BrowseController {
+  private armed = false;
+  private activeDemand = new Map<string, string>();
+  private pending = new Map<string, { rev: string; timer: ReturnType<typeof setTimeout> }>();
+  private refresh: () => void;
+
+  constructor(refresh: () => void) {
+    this.refresh = refresh;
+  }
+
+  arm() {
+    this.armed = true;
+  }
+
+  snapshot() {
+    return Array.from(this.activeDemand, ([id, rev]) => ({ id, rev }));
+  }
+
+  update(visible: Block[]) {
+    if (!this.armed) return;
+    const eligible = new Map(visible.filter(canAutoBrowse).map(b => [b.id, b.rev]));
+    const previousSize = this.activeDemand.size;
+    for (const [id, rev] of this.activeDemand) {
+      if (eligible.get(id) !== rev) this.activeDemand.delete(id);
+    }
+    for (const [id, candidate] of this.pending) {
+      if (eligible.get(id) === candidate.rev) continue;
+      clearTimeout(candidate.timer);
+      this.pending.delete(id);
+    }
+    if (previousSize !== this.activeDemand.size) this.refresh();
+
+    // Each card needs 300 ms of continuous visibility. Repeated draws and
+    // neighboring cards entering/leaving do not restart that interval.
+    for (const [id, rev] of eligible) {
+      if (this.activeDemand.size + this.pending.size >= 6) break;
+      if (this.activeDemand.has(id) || this.pending.has(id)) continue;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        this.activeDemand.set(id, rev);
+        this.refresh();
+      }, 300);
+      this.pending.set(id, { rev, timer });
+    }
+  }
+
+  clear(notify = true) {
+    this.armed = false;
+    for (const { timer } of this.pending.values()) clearTimeout(timer);
+    this.pending.clear();
+    const changed = this.activeDemand.size > 0;
+    this.activeDemand.clear();
+    if (changed && notify) this.refresh();
+  }
+}

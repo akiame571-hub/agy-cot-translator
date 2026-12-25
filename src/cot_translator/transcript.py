@@ -246,6 +246,7 @@ class Block:
     en: str
     truncated: bool
     pending_full: bool
+    source_end_offset: int
 
 
 @dataclass
@@ -276,6 +277,10 @@ class TranscriptReader:
     def has_pending_full(self):
         return bool(self._pending)
 
+    def file_size(self) -> int:
+        """Sample the current logical stream, including any unconsumed chunks."""
+        return sum(path.stat().st_size for path in _paths(self.logs))
+
     def poll(self, limit=512):
         paths = _paths(self.logs)
         if not paths:
@@ -303,7 +308,7 @@ class TranscriptReader:
                     truncated = isinstance(fields, (list, dict, str)) and "thinking" in fields
                     block = Block(identity, _hash(thinking), record.get("step_index"), event[1],
                                   str(record.get("status", "IN_PROGRESS")), str(record.get("model", "")),
-                                  thinking, truncated, truncated)
+                                  thinking, truncated, truncated, self.tail.committed_offset)
                     self.blocks[identity] = changes[identity] = block
                     if truncated:
                         self._pending[identity] = _Pending(line, event, thinking)

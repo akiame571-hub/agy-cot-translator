@@ -2,37 +2,42 @@
 
 为 Google Antigravity 桌面端打造的 **纯离线、零 API 费用、0 显存占用、极低内存** 的思维链（`thinking`）中文实时翻译右侧边栏插件（官方合规 MCP App，不开启 `--remote-debugging-port`，不篡改宿主 DOM）。
 
-同时提供完整可复现的 **隐私脱敏 → 垂域蒸馏 → 全量微调 → CT2 INT8 导出 → 本地纯 CPU 验收** 训练管线，支持直接下载 Release 中的预训练权重开箱使用，或基于自己的历史思维链语料继续微调并无缝热替换。
+同时提供完整可复现的 **隐私脱敏 → 垂域蒸馏 → 全量微调 → CT2 INT8 导出 → 本地纯 CPU 验收 → 精翻/校正语料双轨增量微调** 管线，支持直接下载 Release 中的 `v1_full` 满血版预训练权重开箱使用，或基于自己的历史思维链与日常校正语料持续迭代热替换。
 
 ---
 
 ## 核心特性
 
 - **0 显存 / 极低常驻内存**：
-  - 薄纯 Python 标准库 MCP Server（零第三方服务端依赖），常驻工作集仅 **~26–32 MiB**；
-  - 独立 CPU 翻译子进程（CTranslate2 INT8 + SentencePiece）**仅在缓存未命中时懒加载**，实测 Windows 峰值工作集 **~163–170 MiB**，**0 MB GPU 显存**；
+  - 薄纯 Python 标准库 MCP Server（零第三方服务端依赖），常驻工作集仅 **~10–32 MiB**；
+  - 独立 CPU 翻译子进程（CTranslate2 INT8 + SentencePiece）**仅在缓存未命中时懒加载**，实测 Windows 峰值工作集 **~163–165 MiB**，**0 MB GPU 显存**；
   - 支持 **Windows Job Object (`KILL_ON_JOB_CLOSE`)** 防僵尸进程、空闲 **75 秒自动退出归零** 与侧边栏**一键卸载 Worker**。
+- **单对话独占 + 历史零排队**：
+  - 每个侧边栏默认锁定各自绑定的对话，不再被后台其他活跃对话抢断（支持非侵入式顶部提示条一键切换或忽略）；
+  - **打开哪个对话只翻译哪个，别的不管**：切换对话、隐藏或关闭面板时立即暂停轮询并取消无人观看对话的排队任务；
+  - **历史包袱零排队**：打开/切换包含大量历史思考的对话时，已缓存译文通过只读 SQLite 水合直接显示、未译历史不自动排队也不唤醒 Worker；仅实时新思考立刻按**最新优先**翻译，主动向上翻阅历史时再按视口（防抖 300 ms，单次最多 6 条）懒翻。
 - **0 损坏代码 / 公式 / 路径**：
   - 采用 `[T0]`, `[T1]` 先保护再分句 → 掩码联合微调 → `beam=2` 优先解码 → 占位符多重集校验（失败自动单句升 `beam=4` 重试或回退原文）→ 单遍还原；
   - 运行时结构保护覆盖代码块（含未闭合流式围栏）、LaTeX 公式（`$...$` / `$$...$$` / `\(...\)` / `\[...\]`）、CLI 标志、路径与驼峰/下划线标识符。
-- **原生体验的 Antigravity MCP App 侧边栏**：
-  - 官方 `@modelcontextprotocol/ext-apps` 单文件内联打包（~293 KB，零外链，适配宿主亮/暗色主题）；
-  - 自动跟随当前对话（离线识别并过滤子 Agent）或搜索切换历史会话；
-  - 支持 **双语对照 / 纯中文 / 纯英文**、**自动跟随译 / 按需点翻**、**Beam 2 极速 / Beam 4 精准**、SQLite WAL 掩码句级缓存与模型无缝热替换。
+- **AI 精翻保底 + 增量微调飞轮**：
+  - 对单条离线译文不满意时，支持一键触发 **「✨ AI 精翻」**（自动拉起隔离的后台子对话精准重翻并回写，防递归过滤）或行内手动 **「校正」**；
+  - 精翻与手动校正结果自动沉淀至 SQLite 反馈库（永久隔离留出测试会话），随时通过 **`cot-tune`** 在本机 GPU（如 RTX 3060 6 GB，峰值显存仅 ~1.45 GB）或 Google Colab 上增量微调并无缝热替换模型。
 
 ---
 
-## 实测基准（Pilot `v0.1.0-pilot`，Windows 纯 CPU）
+## 实测基准（`v1.0.0` 全量 `v1_full` vs Pilot，Windows 纯 CPU）
 
-基座：`Helsinki-NLP/opus-mt-en-zh`（77M → 80 MB CT2 INT8），由 `tencent/Hy-MT3-7B` 蒸馏 1,948 条脱敏垂域句 + 483 条通用回放句全量微调（`lr=2e-5`）：
+基座：`Helsinki-NLP/opus-mt-en-zh`（77M → 80 MB CT2 INT8），由 `tencent/Hy-MT3-7B` 蒸馏 **20,085** 条精确 4:1 配比语料（16,070 条脱敏垂域句 + 4,015 条通用回放句 + 长尾术语增强）全量微调（`lr=3e-5`，FP `45.86` → INT8 `45.81`，量化掉点仅 `-0.05`）：
 
-| 配置 | 磁盘体积 | 峰值工作集 (Windows) | 700 字块 P50 / P95 | 287 句 Dev `chrF++` | 500 句占位符精确率 | 代码/公式损坏 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 零样本 `opus-mt` (beam=4) | 80.3 MB | 170.0 MiB | 482 / 549 ms | 24.29 | 90.6% | 0（回退 9.4%） |
-| **Pilot `lr=2e-5` (beam=2)** | 80.3 MB | **162.9 MiB** | **314 / 401 ms** | **36.16 (+12.53)** | **98.2%** | **0**（回退 1.8%） |
-| **Pilot `lr=2e-5` (beam=4)** | 80.3 MB | **170.2 MiB** | **385 / 477 ms** | **37.17 (+12.88)** | **98.6%** | **0**（回退 1.4%） |
+| 配置 | 磁盘体积 | 峰值工作集 (Windows) | 700 字块 P50 / P95 | 287 句 Dev `chrF++` (同口径) | 472 句全量 Dev `chrF++` | 500 句占位符精确率 | 8 封存留出集 (7,635 句) | 代码/公式损坏 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 零样本 `opus-mt` (beam=4) | 80.3 MB | 170.0 MiB | 482 / 549 ms | 24.29 | — | 90.6% | — | 0（回退 9.4%） |
+| Pilot `v0.1.0-pilot` (beam=2) | 80.3 MB | 162.9 MiB | 314 / 401 ms | 36.16 (+11.87) | — | 98.2% | — | 0（回退 1.8%） |
+| Pilot `v0.1.0-pilot` (beam=4) | 80.3 MB | 170.2 MiB | 385 / 477 ms | 37.17 (+12.88) | — | 98.6% | — | 0（回退 1.4%） |
+| **`v1_full` (beam=2，默认)** | 81.0 MB | **164.4 MiB** | **316 / 387 ms** | **44.00 (+19.71)** | **45.60** | **99.4%** | **99.97%** (100% 于 6/8 会话) | **0**（回退 0.6%） |
+| **`v1_full` (beam=4，精准)** | 81.0 MB | **164.5 MiB** | **427 / 501 ms** | **44.00 (+19.71)** | **45.92** | **99.6%** | **99.97%** | **0**（回退 0.4%） |
 
-> 注：FP32 `36.99` → INT8 `37.04`（`+0.04`，零量化掉点）；日常实时推理按 ≤128 SentencePiece token 预算安全切分，稳压 ≤175 MiB 峰值工作集红线。
+> 注：8 份约 700 字的封存留出测试集长样张（共 37 句）在 `v1_full` 下实现 **100.00% 占位符精确、0 次回退、0 损坏**；日常实时推理按 ≤128 SentencePiece token 预算安全切分，稳压 ≤175 MiB 峰值工作集与 0 MB 显存红线。
 
 ---
 
@@ -51,13 +56,13 @@ python -m venv .venv
 
 ### 2. 下载离线模型权重（或自行微调）
 
-从本仓库的 [Releases](https://github.com/akiame571-hub/agy-cot-translator/releases) 下载 `opus-mt-en-zh-cot-pilot-ct2-int8.zip`（~80 MB），解压至：
+从本仓库的 [Releases](https://github.com/akiame571-hub/agy-cot-translator/releases) 下载 `opus-mt-en-zh-cot-v1-full-ct2-int8.zip`（~71 MB），解压至：
 
 ```text
-models/pilot_lr2e5/opus-mt-en-zh-cot-ct2-int8/
+models/v1_full/opus-mt-en-zh-cot-ct2-int8/
 ```
 
-（若后续放入全量训练权重至 `models/v1_full/opus-mt-en-zh-cot-ct2-int8/`，默认 `auto` 模式会自动优先热切换并按模型指纹隔离缓存。）
+默认 `auto` 模式会自动优先热切换 `v1_full`（若不存在则回退至 `pilot_lr2e5`），并按模型 SHA-256 指纹自动隔离 SQLite 缓存。
 
 ### 3. 安装至 Antigravity 插件目录
 
@@ -74,29 +79,53 @@ cd ui && npm ci && cd ..
 
 ---
 
-## 自行构建语料与微调模型（可复现流水线）
+## 日常反馈与双轨增量微调 (`cot-tune`)
 
-如果你想用自己的历史 Antigravity 思维链语料微调专属模型（支持在 Google Colab L4 / A100 上完成蒸馏与全量微调）：
-
-### Step 1：本地抽取、脱敏与零泄漏划分
+在侧边栏中对不满意的译文点击 **「✨ AI 精翻」** 或 **「校正」** 后，译文会立即生效并沉淀至本地 `feedback_pairs` 表，可随时增量微调你的专属模型：
 
 ```powershell
-.\.venv\Scripts\python.exe -m cot_translator.corpus --output data/pilot --seed 42
+# 1) 导出经脱敏审计的增量训练语料（自动与全量蒸馏回放配比防遗忘）
+.\.venv\Scripts\python.exe -m cot_translator.incremental_tune export `
+  --cache-db "$env:USERPROFILE\.gemini\antigravity\plugin_data\cot-translator\cache.sqlite3" `
+  --output data/incremental
+
+# 2A) 本地 GPU 增量微调（如 RTX 3060 6 GB，峰值显存 ~1.45 GB，自动导出 CT2 INT8）
+.\.venv\Scripts\python.exe -m cot_translator.incremental_tune local `
+  --base-model models/v1_full/best-fp `
+  --cache-db "$env:USERPROFILE\.gemini\antigravity\plugin_data\cot-translator\cache.sqlite3" `
+  --output models/v1_inc
+
+# 2B) 或打包脱敏增量包，上传 Google Colab 运行
+.\.venv\Scripts\python.exe -m cot_translator.incremental_tune colab-bundle `
+  --cache-db "$env:USERPROFILE\.gemini\antigravity\plugin_data\cot-translator\cache.sqlite3" `
+  --output artifacts/colab_incremental_bundle.zip
 ```
 
-默认读取 `~/.gemini/antigravity/brain/` 下各会话的 `thinking` 字段（支持 `--brain-dir` 指定快照目录）。在任何长度切分前执行敏感信息审查，完成占位符保护、去重、跨会话零泄漏划分，并输出 `export/sanitization_audit.json`；**请仅上传经过审计的 `export/` 目录与 `pyproject.toml` / `src/`，严禁上传 `local/` 与原始对话日志**。
+---
 
-### Step 2：在 GPU（如 Colab L4 / A100）上蒸馏与全量微调
+## 从零复现全量蒸馏与微调流水线
+
+如果你想基于自己的历史 Antigravity 思维链语料从头蒸馏与微调：
+
+### Step 1：本地抽取、隐私脱敏审计与零泄漏划分
+
+```powershell
+.\.venv\Scripts\python.exe -m cot_translator.corpus --profile full --output data/full --seed 42
+```
+
+默认读取 `~/.gemini/antigravity/brain/` 下各会话的 `thinking` 字段（支持 `--brain-dir` 指定目录）。在任何长度切分前执行敏感信息审查，完成占位符保护、去重、长尾术语补强、跨会话零泄漏划分，并输出 `export/sanitization_audit.json`；**请仅上传经过审计的 `export/` 目录与 `pyproject.toml` / `src/`，严禁上传 `local/` 与原始对话日志**。
+
+### Step 2：在 GPU（如 Colab L4）上蒸馏与全量微调
 
 ```bash
-# 1) 教师对比与断点续传批量蒸馏（需要 transformers >= 5.6）
+# 1) 教师对比与断点续传批量蒸馏（需 transformers >= 5.6）
 python -m pip install ".[teachers]"
 cot-compare --data export --output comparison --batch-size 8
-cot-distill --data export --teacher hy-mt3 --output distilled --batch-size 8
+cot-distill --data export --teacher hy-mt3 --output distilled --batch-size 16
 
 # 2) 全量微调 Marian 并导出 CT2 INT8（建议使用独立训练环境，transformers 4.x）
 python -m pip install ".[train]"
-cot-finetune --data distilled --output models/v1_full --lr 2e-5 --epochs 5
+cot-finetune --data distilled --output models/v1_full --lr 3e-5 --epochs 5 --batch-size 16 --eval-batch-size 64
 ```
 
 ### Step 3：本地纯 CPU 验收
@@ -104,11 +133,11 @@ cot-finetune --data distilled --output models/v1_full --lr 2e-5 --epochs 5
 ```powershell
 .\.venv\Scripts\python.exe -m cot_translator.eval_local `
   --model models/v1_full/opus-mt-en-zh-cot-ct2-int8 `
-  --pilot data/pilot `
-  --distilled-dev artifacts/distilled/distilled_dev.jsonl `
+  --pilot data/full `
+  --distilled-dev artifacts/distilled_full/distilled_dev.jsonl `
   --benchmark-dir artifacts/baselines `
   --intra-threads 4 `
-  --output artifacts/local_eval.json
+  --output artifacts/stage2a_v1_full_eval.json
 ```
 
 ---
@@ -116,10 +145,10 @@ cot-finetune --data distilled --output models/v1_full --lr 2e-5 --epochs 5
 ## 测试
 
 ```powershell
-# Python 后端、预处理、脱敏、Worker 与打包单测
+# Python 后端、预处理、脱敏、队列隔离、Worker、增量微调与打包单测（253 项）
 .\.venv\Scripts\python.exe -m pytest -q
 
-# 前端 XSS 渲染、状态合并与轮询控制单测
+# 前端 XSS 渲染、绑定隔离、防抖回翻与生命周期单测（31 项）
 cd ui && npm test
 ```
 
@@ -129,14 +158,14 @@ cd ui && npm test
 
 ```text
 Antigravity Host (MCP stdio / iframe)
-  ├── dist/panel.html              # 单文件 MCP App UI（@modelcontextprotocol/ext-apps）
-  └── cot_translator.mcp_server    # ~30 MiB 纯 Python stdlib MCP Server
-        ├── transcript.py          # Windows 共享只读增量尾追 + 截断回查 + 离线子 Agent 过滤
-        ├── cache.py               # SQLite WAL 掩码句级缓存 + 原子 settings.json
-        ├── model_registry.py      # SHA-256 指纹热替换模型注册表
+  ├── dist/panel.html              # 单文件 MCP App UI（@modelcontextprotocol/ext-apps，301 KB 零外链）
+  └── cot_translator.mcp_server    # ~10–32 MiB 纯 Python stdlib MCP Server
+        ├── transcript.py          # Windows 共享只读增量尾追 + 截断回查 + 离线子 Agent / 精翻任务过滤
+        ├── cache.py               # SQLite WAL 掩码句级缓存（只读水合 peek_many）+ 精翻反馈库 + 原子配置
+        ├── model_registry.py      # SHA-256 指纹热替换模型注册表（auto 优先 v1_full）
         ├── runtime_text.py        # 保护层包装 + <=128 SentencePiece token 安全切分
-        └── worker_manager.py      # Windows Job Object 门禁 + 75s 空闲回收调度器
-              └── worker.py        # 独立懒加载 CPU INT8 子进程（<=170 MiB，0 VRAM）
+        └── worker_manager.py      # 三级优先级调度（显式 > 最新实时 > 回翻）+ Windows Job Object + 75s 空闲回收
+              └── worker.py        # 独立懒加载 CPU INT8 子进程（<=165 MiB，0 VRAM）
 ```
 
 ---

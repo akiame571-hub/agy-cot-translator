@@ -26,13 +26,16 @@ def test_physical_tail_partial_rewrite_replacement_and_duplicate_steps(work_dir)
     reader = TranscriptReader(work_dir, "main")
     first, second = line("Initial"), line("晚到行🙂", status="CANCELED")
     path.write_bytes(first + second[:-2])
+    assert reader.file_size() == len(first + second) - 2
     initial, = reader.poll()
+    assert initial.source_end_offset == len(first)
     assert initial.id == hashlib.sha256(b"main|2|2026-01-01|PLANNER_RESPONSE|MODEL|0").hexdigest()[:24]
     assert reader.tail.committed_offset == len(first)
     assert reader.poll() == []
     with path.open("ab") as stream:
         stream.write(second[-2:])
     another, = reader.poll()
+    assert another.source_end_offset == reader.file_size() == len(first + second)
     assert initial.id != another.id and another.status == "CANCELED"
     assert reader.tail.line_count == 2
     path.write_bytes(line("Changed") + second)
@@ -67,14 +70,18 @@ def test_lagged_sparse_full_correlation_and_neighbor_drift(work_dir):
     reader = TranscriptReader(work_dir, "main")
     pending, = reader.poll()
     old_revision = pending.rev
+    original_offset = pending.source_end_offset
     assert pending.pending_full and pending.truncated and reader.poll() == []
     with full.open("ab") as stream:
         stream.write(line("abcGOODxyz"))
-    block, = reader.poll()
+    with compact.open("ab") as stream:
+        stream.write(line("Later", step_index=3))
+    later, block = reader.poll()
+    assert block.source_end_offset == original_offset < later.source_end_offset
     assert not block.truncated and not block.pending_full
     assert block.en == "abcGOODxyz" and block.rev != old_revision
     assert block.rev == hashlib.sha256(b"abcGOODxyz").hexdigest()[:24]
-    assert len(reader.blocks) == 1
+    assert len(reader.blocks) == 2
     assert reader._full.offsets[128] == 128 * 3
 
 
@@ -89,6 +96,7 @@ def test_chunks_are_continuous_multibyte_binary_stream(work_dir, kind):
     reader = TranscriptReader(work_dir, "main")
     assert reader.poll() == [] and not reader.tail.committed_offset
     (chunks / "00000001.jsonl").write_bytes(payload[split:split + 8])
+    assert reader.file_size() == len(payload)
     assert [block.en for block in reader.poll()] == ["hello中文🙂", "second"]
     assert reader.tail.committed_offset == len(payload)
     assert reader.poll() == []

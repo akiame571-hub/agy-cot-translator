@@ -3,7 +3,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import { makeCard } from "./cards.ts";
 import {
-  applyChanges, emptyTimeline, mergePage, ordered, pageCandidates, PanelBinding, refinementMessage,
+  applyChanges, BrowseController, emptyTimeline, mergePage, ordered, pageCandidates, PanelBinding, refinementMessage,
   type ActiveConversation, type Block, type Mode, type Page, type Settings,
 } from "./state.ts";
 import { callLimit, PollLoop, saveRevision } from "./transport.ts";
@@ -83,6 +83,7 @@ const filter = input("filter");
 const models = byId<HTMLSelectElement>("models");
 const idle = input("idle");
 let connected = false;
+let tornDown = false;
 let timeline = emptyTimeline();
 let settings: Settings = {
   displayMode: "bilingual", autoFollow: false, autoTranslate: true, beamMode: 2,
@@ -97,6 +98,7 @@ let noticeTimer: number;
 let saving = Promise.resolve();
 
 function notice(text: string) {
+  if (tornDown) return;
   const node = byId("notice");
   node.textContent = text;
   node.hidden = false;
@@ -112,8 +114,12 @@ function onError(error: unknown) {
 }
 
 function call<K extends keyof Results>(name: K, args: Record<string, unknown>): Promise<Results[K]> {
+  const route = navigation;
   return limited(async () => {
     if (!connected || !app.getHostCapabilities()?.serverTools) throw new Error("宿主未启用服务工具");
+    if ((name === "cot_poll" || name === "cot_translate") && (route !== navigation || document.hidden)) {
+      throw new Error("面板已切换");
+    }
     const result = await app.callServerTool({ name, arguments: args });
     if (result.isError || !result.structuredContent) {
       const text = result.content.find(item => item.type === "text");
@@ -152,6 +158,7 @@ function applySettings(state: PublicState) {
   if (state.settingsRevision < revision) return;
   revision = state.settingsRevision;
   settings = state.settings;
+  if (!settings.autoTranslate) browse.clear(false);
   const options = JSON.stringify([state.models, state.activeModel.id, settings.modelSelection]);
   if (options !== modelOptions) {
     modelOptions = options;
@@ -233,7 +240,19 @@ function refinementActions(cid: string, block: Block) {
 
 const rendered = new Map<string, { block: Block; node: HTMLElement; mode: Mode }>();
 const pending = new Set<string>();
-const reviewWindows: string[] = [];
+const browse = new BrowseController(() => void loop.refresh());
+let suppressScroll = true;
+let lastScrollTop = stream.scrollTop;
+
+function resetNavigation() {
+  navigation++;
+  browse.clear(false);
+  pending.clear();
+  historyRequested = false;
+  button("older").disabled = false;
+  suppressScroll = true;
+}
+
 function nearBottom() {
   return stream.scrollHeight - stream.scrollTop - stream.clientHeight < 64;
 }
@@ -245,17 +264,29 @@ function visibleBlocks() {
     const rect = node.getBoundingClientRect();
     if (rect.top >= bounds.bottom) break;
     const block = timeline.blocks.get((node as HTMLElement).dataset.id!);
-    if (rect.bottom > bounds.top && block && !pending.has(block.id)) blocks.push(block);
+    if (rect.bottom > bounds.top && block) blocks.push(block);
   }
   return blocks;
 }
 
+function manualCandidates(visible: Block[]) {
+  return pageCandidates(visible.filter(block => !pending.has(block.id)));
+}
+
 function syncScroll() {
-  if (nearBottom()) byId("latest").hidden = true;
-  button("batch").disabled = !pageCandidates(visibleBlocks()).length;
+  lastScrollTop = stream.scrollTop;
+  const visible = visibleBlocks();
+  if (nearBottom()) {
+    byId("latest").hidden = true;
+    browse.clear();
+  } else if (settings.autoTranslate && !document.hidden) {
+    browse.update(visible);
+  }
+  button("batch").disabled = !manualCandidates(visible).length;
 }
 
 function draw(reason: "reset" | "older" | "live" | "filter" | "update" = "update") {
+  suppressScroll = true;
   const stick = nearBottom();
   const viewport = stream.getBoundingClientRect();
   const anchor = Array.from(cards.children).find(node => node.getBoundingClientRect().bottom > viewport.top);
@@ -289,7 +320,7 @@ function draw(reason: "reset" | "older" | "live" | "filter" | "update" = "update
     : timeline.cid ? "等待当前对话产生思维链" : "暂无可用对话";
   button("older").hidden = !timeline.before;
 
-  if (reason === "filter") {
+  if (reason === "filter" || (reason === "older" && stick)) {
     stream.scrollTop = 0;
     byId("latest").hidden = true;
   } else if (reason === "reset" || (stick && reason !== "older")) {
@@ -305,8 +336,9 @@ function draw(reason: "reset" | "older" | "live" | "filter" | "update" = "update
 }
 
 async function translate(blocks: Block[]) {
+  const route = navigation;
   const cid = timeline.cid;
-  if (!cid || !blocks.length || blocks.some(block => pending.has(block.id))) return;
+  if (!cid || cid !== binding.boundCid || !blocks.length || blocks.some(block => pending.has(block.id))) return;
   const first = blocks[0];
   const force = blocks.length === 1 && (first.zh !== null || first.state === "error" || first.truncated || first.pendingFull);
   blocks.forEach(block => pending.add(block.id));
@@ -315,30 +347,20 @@ async function translate(blocks: Block[]) {
     const response = await call("cot_translate", {
       viewId, cid, blocks: blocks.map(({ id, rev }) => ({ id, rev })), beam: settings.beamMode, force,
     });
-    if (cid !== timeline.cid) return;
+    if (route !== navigation || cid !== timeline.cid) return;
     const fresh = response.results.filter(block => timeline.blocks.get(block.id)?.rev === block.rev);
     timeline.blocks = applyChanges(timeline.blocks, fresh);
     if (response.busy) notice("翻译队列已满或模型不可用");
     else if (response.stale) notice("原文已更新，正在刷新");
-    if (response.accepted) {
-      // The server keeps watching previously seen queued items. Revisit an
-      // older manual selection once so it enters that watch set.
-      const rows = ordered(timeline.blocks);
-      let end = rows.length - 24;
-      for (const block of [...blocks].reverse()) {
-        const index = rows.findIndex(row => row.id === block.id);
-        if (index < 0 || index >= end) continue;
-        reviewWindows.push(rows[index + 1].id);
-        end = index - 23;
-      }
-    }
     if (fresh.length) draw();
     await loop.refresh();
   } catch (error) {
-    onError(error);
+    if (route === navigation) onError(error);
   } finally {
-    blocks.forEach(block => pending.delete(block.id));
-    syncScroll();
+    if (route === navigation) {
+      blocks.forEach(block => pending.delete(block.id));
+      syncScroll();
+    }
   }
 }
 
@@ -370,12 +392,9 @@ function showSuggestion() {
 
 function navigate(cid: string | null | undefined, explicit = true) {
   if (!binding.bind(cid, explicit)) return;
-  navigation++;
+  resetNavigation();
   input("follow").checked = false;
   showSuggestion();
-  historyRequested = false;
-  button("older").disabled = false;
-  reviewWindows.length = 0;
   if (filter.value) {
     filter.value = "";
     draw("filter");
@@ -388,15 +407,17 @@ let lastBeam: number | undefined;
 async function poll(): Promise<number> {
   const route = navigation;
   const older = historyRequested && !!timeline.before;
-  const before = older ? timeline.before : reviewWindows.shift();
+  const before = older ? timeline.before : null;
+  const demand = browse.snapshot();
   historyRequested = false;
   const args = {
-    viewId, ...binding.pollArgs(), ...(timeline.cursor ? { cursor: timeline.cursor } : {}),
+    viewId, active: true, ...binding.pollArgs(), ...(timeline.cursor ? { cursor: timeline.cursor } : {}),
+    ...(demand.length ? { browse: demand } : {}),
     ...(before ? { before } : {}),
   };
   try {
     const result = await call("cot_poll", args);
-    if (route !== navigation) return 0;
+    if (route !== navigation || document.hidden || !connected) return 0;
     const changed = result.cid !== timeline.cid;
     const previousMode = mode();
     applySettings(result);
@@ -405,7 +426,7 @@ async function poll(): Promise<number> {
     if (!result.reset && (lastGeneration !== result.modelGeneration || lastBeam !== result.settings.beamMode)) {
       // Translations outside the live window belong to the previous decoder.
       timeline.cursor = null;
-      reviewWindows.length = 0;
+      resetNavigation();
       return 0;
     }
     lastGeneration = result.modelGeneration;
@@ -414,8 +435,8 @@ async function poll(): Promise<number> {
     binding.acceptPoll(timeline.cid, result.suggestedActive);
     showSuggestion();
     if (changed) {
+      resetNavigation();
       filter.value = "";
-      reviewWindows.length = 0;
       showConversation();
       nextTitleRefresh = 0;
     }
@@ -427,8 +448,11 @@ async function poll(): Promise<number> {
       draw(result.reset ? "reset" : older ? "older" : "live");
     }
     return result.nextPollMs;
+  } catch (error) {
+    if (route !== navigation) return 0;
+    throw error;
   } finally {
-    if (older) button("older").disabled = false;
+    if (older && route === navigation) button("older").disabled = false;
   }
 }
 
@@ -486,7 +510,7 @@ input("query").oninput = () => {
 button("refresh").onclick = input("subagents").onchange = () => void listConversations();
 button("more").onclick = () => void listConversations(true);
 input("follow").onchange = () => {
-  navigation++;
+  resetNavigation();
   binding.setFollow(input("follow").checked);
   showSuggestion();
   void loop.refresh();
@@ -508,15 +532,44 @@ models.onchange = () => void save({ modelSelection: models.value });
 idle.oninput = () => byId("seconds").textContent = `${idle.value} 秒`;
 idle.onchange = () => void save({ idleTimeoutSec: idle.valueAsNumber });
 filter.oninput = () => draw("filter");
-stream.onscroll = syncScroll;
-window.addEventListener("resize", syncScroll);
-button("latest").onclick = () => stream.scrollTop = stream.scrollHeight;
+// Scroll events also fire asynchronously after layout and scrollTop writes.
+// Only a fresh scrolling gesture can lift the guard set by draw().
+stream.addEventListener("wheel", event => {
+  suppressScroll = event.deltaY >= 0 || event.ctrlKey;
+}, { passive: true });
+stream.addEventListener("keydown", event => {
+  if (event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement) return;
+  suppressScroll = !(["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey));
+});
+stream.addEventListener("pointerdown", event => {
+  suppressScroll = event.pointerType !== "touch" && event.target !== stream;
+});
+cards.addEventListener("click", () => suppressScroll = true, { capture: true });
+stream.onscroll = () => {
+  if (!suppressScroll && stream.scrollTop < lastScrollTop && !nearBottom() &&
+      settings.autoTranslate && !document.hidden && timeline.cid === binding.boundCid) browse.arm();
+  syncScroll();
+};
+function layoutChanged() {
+  suppressScroll = true;
+  syncScroll();
+}
+window.addEventListener("resize", layoutChanged);
+const cardLayout = new ResizeObserver(layoutChanged);
+cardLayout.observe(cards);
+button("latest").onclick = () => {
+  suppressScroll = true;
+  browse.clear();
+  stream.scrollTop = stream.scrollHeight;
+  syncScroll();
+};
 button("older").onclick = () => {
+  if (settings.autoTranslate) browse.arm();
   button("older").disabled = true;
   historyRequested = true;
   void loop.refresh();
 };
-button("batch").onclick = () => void translate(pageCandidates(visibleBlocks()));
+button("batch").onclick = () => void translate(manualCandidates(visibleBlocks()));
 button("unload").onclick = async () => {
   button("unload").disabled = true;
   try {
@@ -555,17 +608,31 @@ app.ontoolresult = result => {
   navigate(open.cid ?? open.suggestedCid, open.bound === true);
 };
 app.onhostcontextchanged = theme;
+function deactivate() {
+  resetNavigation();
+  if (connected) {
+    // Send immediately, even when the normal tool-call slots are occupied.
+    void app.callServerTool({ name: "cot_poll", arguments: { viewId, active: false } }).catch(() => {});
+  }
+}
 app.onteardown = async () => {
+  deactivate();
+  tornDown = true;
   connected = false;
   loop.stop();
+  cardLayout.disconnect();
   clearTimeout(searchTimer);
   clearTimeout(noticeTimer);
   return {};
 };
-document.addEventListener("visibilitychange", () => loop.visibilityChanged());
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) deactivate();
+  loop.visibilityChanged();
+});
 
 async function start() {
   await app.connect();
+  if (tornDown) return;
   theme(app.getHostContext());
   if (!app.getHostCapabilities()?.serverTools) {
     byId("empty").textContent = "宿主未启用服务工具，无法加载思维链";
