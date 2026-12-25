@@ -1,4 +1,4 @@
-"""Build the reproducible, masked Stage 1 pilot from local thinking records."""
+"""Build a reproducible, masked pilot or full corpus from local thinking records."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ from pathlib import Path
 from .protect import PLACEHOLDER_RE, segment
 from .replay_seed import replay_sentences
 from .sanitize import SanitizationAudit
+from .synthetic_terms import SYNTHETIC_DOMAINS, synthetic_term_sentences
+from .transcript import _Stream
 
 DEFAULT_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 HOLDOUT_PREFIXES = (
@@ -70,7 +72,7 @@ class Candidate:
     def row(self, split: str, local: bool = False) -> dict:
         row = {
             "id": "s" + _digest(self.src),
-            "conversation": "c" + _digest(self.conversation),
+            "conversation": "synthetic" if self.conversation == "synthetic" else "c" + _digest(self.conversation),
             "src": self.src,
             "domain": self.domain,
             "split": split,
@@ -82,28 +84,38 @@ class Candidate:
         return row
 
 
+def _transcript_lines(logs: Path):
+    complete = logs / "transcript_full.jsonl"
+    if complete.is_file():
+        with complete.open(encoding="utf-8-sig") as stream:
+            yield from stream
+        return
+
+    def chunk_order(path: Path):
+        return [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", path.name)]
+
+    chunks = sorted((logs / "chunks" / "transcript_full").glob("*.jsonl"), key=chunk_order)
+    if chunks:
+        # A boundary may fall anywhere, even inside a UTF-8 code point or the BOM.
+        with _Stream(chunks) as stream:
+            for index, raw in enumerate(iter(stream.readline, b"")):
+                yield raw.decode("utf-8-sig" if index == 0 else "utf-8")
+
+
 def iter_thinking(brain_dir: Path):
     """Use full logs or their ordered chunks, never both, never tool/user text."""
     for folder in sorted(brain_dir.iterdir()):
         logs = folder / ".system_generated" / "logs"
-        complete = logs / "transcript_full.jsonl"
-        files = (
-            [complete]
-            if complete.is_file()
-            else sorted((logs / "chunks" / "transcript_full").glob("*.jsonl"))
-        )
-        for path in files:
-            with path.open(encoding="utf-8-sig") as f:
-                for line_number, line in enumerate(f, 1):
-                    if not line.strip():
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except json.JSONDecodeError:
-                        raise ValueError(f"invalid conversation JSON on line {line_number}") from None
-                    thinking = record.get("thinking")
-                    if isinstance(thinking, str) and thinking.strip():
-                        yield folder.name, thinking
+        for line_number, line in enumerate(_transcript_lines(logs), 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                raise ValueError(f"invalid conversation JSON on line {line_number}") from None
+            thinking = record.get("thinking")
+            if isinstance(thinking, str) and thinking.strip():
+                yield folder.name, thinking
 
 
 def extract(brain_dir: Path, audit: SanitizationAudit) -> list[Candidate]:
@@ -252,18 +264,62 @@ def pilot(rows: list[Candidate], seed: int = 42) -> dict[str, list[Candidate]]:
         raise ValueError("train placeholder share outside 25–35%")
     dev_eval = sample(dev, 300, rng, masked_share=0.4)
     compare = sample(dev_eval, 150, rng, masked_share=0.5)
-    used = {r.src for r in domain + dev_eval}
-    stress = [r for r in dev + train if r.mapping and r.src not in used]
-    rng.shuffle(stress)
-    stress.sort(key=lambda r: (len(r.mapping), max(map(len, r.mapping.values()))), reverse=True)
-    if len(stress) < 500:
-        raise ValueError("insufficient unused protected examples for stress set")
     return {
         "train_domain": domain,
         "replay_general": replay,
         "dev_eval": dev_eval,
         "teacher_compare": compare,
-        "placeholder_stress": stress[:500],
+        "placeholder_stress": _stress(dev + train, domain + dev_eval, rng),
+        "sealed_holdout": sealed,
+    }
+
+
+def _stress(pool: list[Candidate], selected: list[Candidate], rng: random.Random) -> list[Candidate]:
+    used = {r.src for r in selected}
+    stress = [r for r in pool if r.mapping and r.src not in used]
+    rng.shuffle(stress)
+    stress.sort(key=lambda r: (len(r.mapping), max(map(len, r.mapping.values()))), reverse=True)
+    if len(stress) < 500:
+        raise ValueError("insufficient unused protected examples for stress set")
+    return stress[:500]
+
+
+def _synthetic_candidates() -> list[Candidate]:
+    audit = SanitizationAudit()
+    rows = []
+    for text in synthetic_term_sentences():
+        if not audit.accept(text):
+            raise ValueError("privacy audit failed for synthetic input")
+        for piece in segment(text):
+            rows.append(Candidate("synthetic", piece.masked, SYNTHETIC_DOMAINS[text], piece.mapping))
+    return rows
+
+
+def full(rows: list[Candidate], seed: int = 42) -> dict[str, list[Candidate]]:
+    rng = random.Random(seed)
+    pools = partition(rows, rng, 18)
+    # Reserve evaluation sources first. Remove curated examples from the real
+    # training pool before sampling so they cannot reduce the 16,000-row quota.
+    unique = deduplicate({
+        "sealed_holdout": pools["sealed_holdout"],
+        "dev": pools["dev"],
+        "replay_general": [Candidate("replay", text, "general", {}) for text in replay_sentences(4400)],
+        "synthetic": _synthetic_candidates(),
+        "train": pools["train"],
+    })
+    sealed, dev, replay, synthetic, train = unique.values()
+    if len(replay) != 4400 or {row.conversation[:8] for row in sealed} != set(HOLDOUT_PREFIXES):
+        raise ValueError("deduplication exhausted replay or a sealed conversation")
+    assert_isolated(sealed, dev, train + synthetic + replay)
+    real = sample(train, 16_000, rng, cap=800, masked_share=0.26)
+    if not 0.22 <= sum(bool(r.mapping) for r in real) / len(real) <= 0.35:
+        raise ValueError("train placeholder share outside 22–35%")
+    dev_eval = sample(dev, 500, rng, masked_share=0.4)
+    return {
+        "train_domain": real + synthetic,
+        "replay_general": replay,
+        "dev_eval": dev_eval,
+        "placeholder_stress": _stress(dev + train, real + dev_eval, rng),
         "sealed_holdout": sealed,
     }
 
@@ -274,11 +330,14 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
             stream.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
-def build(brain_dir: Path, output: Path, seed: int = 42) -> dict:
+def build(brain_dir: Path, output: Path, seed: int = 42, profile: str = "pilot") -> dict:
+    if profile not in ("pilot", "full"):
+        raise ValueError("profile must be pilot or full")
     if output.exists():
-        raise FileExistsError("choose a fresh output directory for this pilot")
+        raise FileExistsError(f"choose a fresh output directory for this {profile}")
     audit = SanitizationAudit()
-    splits = pilot(extract(brain_dir, audit), seed)
+    builder = pilot if profile == "pilot" else full
+    splits = builder(extract(brain_dir, audit), seed)
     export = {k: [r.row(k) for r in rows] for k, rows in splits.items() if k != "sealed_holdout"}
     local = {k: [r.row(k, local=True) for r in splits[k]] for k in ("sealed_holdout", "placeholder_stress")}
     report = audit.verify(export)
@@ -315,10 +374,12 @@ def build(brain_dir: Path, output: Path, seed: int = 42) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--brain-dir", type=Path, default=DEFAULT_BRAIN_DIR)
-    parser.add_argument("--output", type=Path, default=Path("data/pilot"))
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--profile", choices=("pilot", "full"), default="pilot")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-    print(json.dumps(build(args.brain_dir, args.output, args.seed), indent=2))
+    output = args.output or Path("data") / args.profile
+    print(json.dumps(build(args.brain_dir, output, args.seed, args.profile), indent=2))
 
 
 if __name__ == "__main__":

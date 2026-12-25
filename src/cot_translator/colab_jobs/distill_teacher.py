@@ -7,6 +7,7 @@ import json
 import os
 from collections import Counter
 from pathlib import Path
+from time import perf_counter
 
 from ..quality_gates import gate_errors
 from .common import TEACHERS, batches, read_export, run_teacher, save_json, teacher_vocab
@@ -42,14 +43,18 @@ def distill(rows: list[dict], teacher: str, output: Path, batch_size: int, vocab
     output.mkdir(parents=True, exist_ok=True)
     path = output / "checkpoint.jsonl"
     done = resume(path, rows, teacher)
-    pending = [r for r in rows if r["id"] not in done]
+    pending = sorted((r for r in rows if r["id"] not in done), key=lambda r: len(r["src"]))
 
     def translate(generate):
+        started = perf_counter()
+        resumed = last_report = len(done)
+        retried = sum(bool(item["initial_errors"]) for item in done.values())
         with path.open("a", encoding="utf-8", newline="\n") as f:
-            for batch in batches(pending, batch_size):
+            for index, batch in enumerate(batches(pending, batch_size), 1):
                 outputs, _ = generate(batch)
                 first = [gate_errors(r["src"], zh, vocab) for r, zh in zip(batch, outputs, strict=True)]
                 failed = [i for i, errors in enumerate(first) if errors]
+                retried += len(failed)
                 if failed:
                     retries, _ = generate([batch[i] for i in failed], retry=True)
                     for i, replacement in zip(failed, retries, strict=True):
@@ -60,6 +65,17 @@ def distill(rows: list[dict], teacher: str, output: Path, batch_size: int, vocab
                     f.write(json.dumps(item, ensure_ascii=False) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
+                count = len(done)
+                if index % 5 == 0 or count - last_report >= 500 or count == len(rows):
+                    elapsed = max(perf_counter() - started, 1e-6)
+                    rate = (count - resumed) / elapsed
+                    eta = (len(rows) - count) / rate
+                    print(
+                        f"{teacher} {count}/{len(rows)}  elapsed {elapsed:.1f}s  "
+                        f"{rate:.2f} sent/s  ETA {eta:.0f}s  retry {retried / count:.1%}",
+                        flush=True,
+                    )
+                    last_report = count
 
     if pending:
         runner(teacher, translate)

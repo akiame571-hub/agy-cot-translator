@@ -6,6 +6,7 @@ import argparse
 import math
 import random
 from pathlib import Path
+from time import perf_counter
 
 from ..inference import Translator
 from ..protect import verify_placeholders
@@ -37,7 +38,7 @@ def metrics(dev: list[dict], predictions: list[str]) -> dict:
     return {"chrf_pp": score, "placeholder_exact": exact / len(dev)}
 
 
-def evaluate_fp(model, tokenizer, dev, batch_size):
+def evaluate_fp(model, tokenizer, dev, batch_size, max_length=512):
     import torch
 
     model.eval()
@@ -45,7 +46,7 @@ def evaluate_fp(model, tokenizer, dev, batch_size):
     with torch.inference_mode():
         for batch in batches(dev, batch_size):
             inputs = tokenizer([r["src"] for r in batch], return_tensors="pt", padding=True).to(model.device)
-            generated = model.generate(**inputs, num_beams=4, max_length=512)
+            generated = model.generate(**inputs, num_beams=4, max_length=max_length)
             predictions.extend(tokenizer.batch_decode(generated, skip_special_tokens=True))
     return metrics(dev, predictions)
 
@@ -57,6 +58,8 @@ def train(args):
     set_seed(args.seed)
     if not torch.cuda.is_available():
         raise RuntimeError("select a Colab GPU for training")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
     tokenizer = MarianTokenizer.from_pretrained(OPUS)
     model = MarianMTModel.from_pretrained(OPUS).cuda()
     rows = read_rows(args.data / "distilled_train.jsonl")
@@ -85,6 +88,9 @@ def train(args):
     checkpoint = args.output / "best-fp"
     rng = random.Random(args.seed)
     for epoch in range(args.epochs):
+        started = perf_counter()
+        quarter = 0
+        print(f"Epoch {epoch + 1}/{args.epochs}  {len(train_rows)} pairs  {steps} steps", flush=True)
         rng.shuffle(train_rows)
         model.train()
         for step, batch in enumerate(batches(train_rows, args.batch_size), 1):
@@ -109,9 +115,15 @@ def train(args):
             del logits, loss
             if step not in validate_at:
                 continue
-            scores = evaluate_fp(model, tokenizer, dev, args.batch_size)
+            quarter += 1
+            scores = evaluate_fp(model, tokenizer, dev, args.eval_batch_size, args.max_eval_length)
             history.append({"epoch": epoch + step / steps, **scores})
-            print(history[-1], flush=True)
+            print(
+                f"Epoch {epoch + 1}/{args.epochs}  validation {quarter}/{len(validate_at)}  "
+                f"step {step}/{steps}  chrF++ {scores['chrf_pp']:.2f}  "
+                f"placeholders {scores['placeholder_exact']:.2%}  elapsed {perf_counter() - started:.1f}s",
+                flush=True,
+            )
             rank = (scores["chrf_pp"], scores["placeholder_exact"])
             if rank > best:
                 best = rank
@@ -121,6 +133,7 @@ def train(args):
             else:
                 stale += 1
                 if stale >= 3:
+                    print("Stopping after three validations without improvement.", flush=True)
                     break
             model.train()
         if stale >= 3:
@@ -134,7 +147,8 @@ def export(args, checkpoint, dev, history, train_size):
 
     model = MarianMTModel.from_pretrained(checkpoint).cuda()
     tokenizer = MarianTokenizer.from_pretrained(checkpoint)
-    fp = evaluate_fp(model, tokenizer, dev, args.batch_size)
+    # Compare both exports at the deployed decoding limit, even after shorter validation.
+    fp = evaluate_fp(model, tokenizer, dev, args.eval_batch_size)
     del model
     destination = args.output / "opus-mt-en-zh-cot-ct2-int8"
     converter = ctranslate2.converters.TransformersConverter(
@@ -168,9 +182,15 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path("models/pilot"))
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--eval-batch-size", type=int, help="GPU validation batch size (at least 32 by default)")
+    parser.add_argument("--max-eval-length", type=int, default=512, help="Quarter-epoch decoding limit")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--lr", type=float, default=2e-5)
     args = parser.parse_args()
+    if args.eval_batch_size is None:
+        args.eval_batch_size = max(args.batch_size, 32)
+    if args.eval_batch_size < 1 or not 2 <= args.max_eval_length <= 512:
+        parser.error("eval batch size must be positive and max eval length must be between 2 and 512")
     if min(args.batch_size, args.epochs, args.lr) <= 0:
         parser.error("batch size, epochs and learning rate must be positive")
     args.output.mkdir(parents=True, exist_ok=False)
