@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "cot-translator": {
+      "command": "${PYTHON}",
+      "args": [
+        "-B", "-u", "-X", "utf8", "-m", "cot_translator.mcp_server",
+        "--data-dir", "${PLUGIN_DATA}",
+        "--models-dir", "${MODELS_DIR}",
+        "--html", "${PLUGIN_ROOT}/dist/panel.html"
+      ],
+      "env": {
+        "PYTHONPATH": "${SRC}",
+        "PYTHONUTF8": "1",
+        "PYTHONNOUSERSITE": "1"
+      }
+    }
+  }
+}

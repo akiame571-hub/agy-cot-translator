@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>思维链翻译</title>
+  <!-- styles -->
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true">
+    <symbol id="search" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.7"/><path d="m13 13 4.5 4.5"/></symbol>
+    <symbol id="copy" viewBox="0 0 20 20"><rect x="7" y="7" width="10" height="11" rx="2"/><path d="M13 4V3a1 1 0 0 0-1-1H4a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></symbol>
+    <symbol id="down" viewBox="0 0 20 20"><path d="m5 8 5 5 5-5"/></symbol>
+    <symbol id="translate" viewBox="0 0 20 20"><path d="M2 5h10M7 2v3m3 0c-.8 4-3.5 7-8 9m2-6c1 2.3 2.5 3.7 5 5m1 5 4-10 4 10m-6.6-3.5h5.2"/></symbol>
+  </svg>
+  <header>
+    <div class="row top">
+      <button id="picker" popovertarget="conversations" aria-label="选择对话">
+        <span class="logo"><!-- logo --></span>
+        <span id="conversationTitle">选择对话</span>
+        <span id="running" class="dot live" title="运行中" aria-label="运行中" hidden></span>
+        <svg class="icon"><use href="#down"/></svg>
+      </button>
+      <button class="square" id="settingsButton" popovertarget="settings" title="翻译设置" aria-label="翻译设置">
+        <svg class="icon" viewBox="0 0 20 20"><path d="M3 5h5m4 0h5M3 14h2m4 0h8"/><circle cx="10" cy="5" r="2.2"/><circle cx="7" cy="14" r="2.2"/></svg>
+      </button>
+    </div>
+    <div class="controls">
+      <div class="row toggles">
+        <div id="modes" class="segment" role="group" aria-label="显示模式">
+          <button data-mode="bilingual" aria-pressed="true">双语</button>
+          <button data-mode="zh">纯中</button>
+          <button data-mode="en">纯英</button>
+        </div>
+        <div id="translation" class="segment" role="group" aria-label="翻译模式">
+          <button data-auto="true" aria-pressed="true">自动译</button>
+          <button data-auto="false">点翻</button>
+        </div>
+      </div>
+      <label class="search">
+        <svg class="icon"><use href="#search"/></svg>
+        <input id="filter" type="search" placeholder="筛选当前思维链" aria-label="筛选当前思维链" autocomplete="off">
+      </label>
+    </div>
+  </header>
+  <aside class="row" id="suggestion" hidden>
+    <span>其他活跃对话：<span id="suggestionTitle"></span></span>
+    <button class="link" id="switchSuggestion">切换</button>
+    <button id="ignoreSuggestion">忽略</button>
+  </aside>
+  <section popover id="conversations" aria-label="选择对话">
+    <div class="row">
+      <label class="search">
+        <svg class="icon"><use href="#search"/></svg>
+        <input id="query" maxlength="256" type="search" placeholder="搜索对话或 ID" aria-label="搜索对话或 ID" autocomplete="off" autofocus>
+      </label>
+      <button class="square" id="refresh" title="刷新对话" aria-label="刷新对话">
+        <svg class="icon" viewBox="0 0 20 20"><path d="M17 3v5h-5M3 17v-5h5M3.5 7A7 7 0 0 1 17 8M3 12a7 7 0 0 0 13.5 1"/></svg>
+      </button>
+    </div>
+    <div class="row preferences">
+      <label><input type="checkbox" role="switch" id="follow">本面板自动跟随活跃对话（易被其他运行中对话切走）</label>
+      <label><input type="checkbox" id="subagents">显示子 Agent</label>
+    </div>
+    <div id="choices"></div>
+    <button id="more" class="link" hidden>更多对话</button>
+  </section>
+  <section popover id="settings" aria-label="翻译设置">
+    <h2>翻译设置</h2>
+    <div class="row spread">
+      <span>解码模式</span>
+      <div id="beams" class="segment" role="group" aria-label="解码模式">
+        <button data-beam="2" aria-pressed="true">Beam 2 极速</button>
+        <button data-beam="4">Beam 4 精准</button>
+      </div>
+    </div>
+    <div class="row spread"><label for="models">离线模型</label><span id="modelState" class="badge"></span></div>
+    <select id="models"><option value="auto">自动优先满血版 (auto)</option></select>
+    <div class="row spread"><label for="idle">空闲后卸载 Worker</label><output id="seconds" for="idle">75 秒</output></div>
+    <input type="range" id="idle" min="30" max="300" step="1" value="75">
+  </section>
+  <main>
+    <div id="stream" tabindex="0" aria-label="思维链时间线">
+      <div class="row history">
+        <button class="link" id="older" hidden>加载更早思维链</button>
+        <span class="badge" id="sync" hidden>正在同步日志...</span>
+      </div>
+      <div id="cards"></div>
+      <div id="empty" role="status">正在连接翻译服务...</div>
+    </div>
+    <button id="latest" hidden>↓ 新思维链</button>
+    <div id="notice" role="status" hidden></div>
+  </main>
+  <footer>
+    <div class="row spread">
+      <span class="row worker"><span class="dot" id="workerDot"></span><span id="worker">Worker 休眠 · 0 MiB</span></span>
+      <button id="unload" disabled>卸载 Worker</button>
+    </div>
+    <div class="row spread">
+      <div class="metrics"><span class="badge" id="model">检测模型中</span><span id="server"></span></div>
+      <button id="batch" class="primary" disabled><svg class="icon"><use href="#translate"/></svg>译当前页</button>
+    </div>
+  </footer>
+  <template id="card">
+    <article>
+      <div class="meta row">
+        <span class="step"></span><time></time><span class="source"></span>
+        <span class="outcome badge"></span>
+      </div>
+      <div class="pair">
+        <div class="zh prose" lang="zh-CN"></div>
+        <div class="en prose" lang="en"></div>
+      </div>
+      <div class="fallback" hidden>部分句已安全回退原文（0 损坏）</div>
+      <div class="actions row">
+        <button class="translate link"><svg class="icon"><use href="#translate"/></svg><span></span></button>
+        <button class="copyZh"><svg class="icon"><use href="#copy"/></svg>复制中</button>
+        <button class="copyEn"><svg class="icon"><use href="#copy"/></svg>复制英</button>
+        <button class="collapse" hidden><span></span><svg class="icon"><use href="#down"/></svg></button>
+      </div>
+    </article>
+  </template>
+  <!-- app -->
+</body>
+</html>

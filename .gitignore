@@ -1,0 +1,16 @@
+data/
+models/
+artifacts/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+pytest-cache-files-*/
+build/
+dist/
+!/dist/
+/dist/*
+!/dist/panel.html
+ui/node_modules/
+HANDOFF.md

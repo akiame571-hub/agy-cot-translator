@@ -1,0 +1,15 @@
+{
+  "name": "cot-translator",
+  "displayName": "离线思维链汉化 (CoT Translator)",
+  "version": "0.1.0",
+  "description": "纯离线、0 显存、极低内存的 Antigravity 思维链中文实时翻译侧边栏插件（CT2 INT8 + SQLite 缓存 + 懒加载 CPU Worker）。",
+  "author": "akiame571-hub",
+  "homepage": "https://github.com/akiame571-hub/agy-cot-translator",
+  "repository": "https://github.com/akiame571-hub/agy-cot-translator",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开离线思维链翻译侧边栏",
+    "用中英双语查看当前对话的思维链",
+    "只显示当前对话的中文思维链"
+  ]
+}
