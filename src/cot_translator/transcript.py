@@ -14,6 +14,7 @@ from pathlib import Path
 from .win32_native import get_file_identity, open_shared_read
 
 DEFAULT_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+REFINE_TASK_MARKER = "[COT_REFINE_TASK]"
 _WINDOW = 1024
 _TRUNCATION = re.compile(
     r"\n?<truncated \d+ bytes>\n?|\s*(?:\.{3}|…)?\[?<?(?:truncated|omitted)[^\]\n>]*[>\]](?:\.{3}|…)?\s*",
@@ -418,6 +419,20 @@ class Conversation:
     title: str = ""
     summary: str = ""
     count: int | None = None
+    is_refine_task: bool = False
+
+    def inspect_first_input(self):
+        # Detect helpers before sorting or making suggestions, even when
+        # ConversationService has already supplied a title.
+        with _Stream(self.paths) as stream:
+            while raw := stream.readline():
+                if b"USER_INPUT" not in raw:
+                    continue
+                record = _record(raw)
+                if record.get("type") == "USER_INPUT":
+                    self.is_refine_task = REFINE_TASK_MARKER in str(record.get("content", ""))
+                    self.title = _title(record)
+                    break
 
     def describe(self):
         if self.count is None:
@@ -481,6 +496,11 @@ class ConversationTracker:
                 continue
             old = self.conversations.get(cid)
             row = old if old and old.updated == updated and old.paths == paths else Conversation(cid, paths, updated)
+            if row is not old:
+                try:
+                    row.inspect_first_input()
+                except OSError:
+                    continue
             extra = enriched.get(cid, {}) if enriched else {}
             annotations = extra.get("annotations")
             state = extra.get("state")
@@ -493,7 +513,7 @@ class ConversationTracker:
             row.title = str(annotations.get("title") or extra.get("title") or row.title)[:96]
             rows[cid] = row
         for row in rows.values():
-            row.is_subagent = row.cid in self.parents
+            row.is_subagent = row.is_refine_task or row.cid in self.parents
         self.conversations = dict(sorted(rows.items(), key=lambda item: (-item[1].updated, item[0])))
         return self.conversations
 

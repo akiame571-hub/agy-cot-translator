@@ -78,6 +78,7 @@
     <select id="models"><option value="auto">自动优先满血版 (auto)</option></select>
     <div class="row spread"><label for="idle">空闲后卸载 Worker</label><output id="seconds" for="idle">75 秒</output></div>
     <input type="range" id="idle" min="30" max="300" step="1" value="75">
+    <p id="feedback"></p>
   </section>
   <main>
     <div id="stream" tabindex="0" aria-label="思维链时间线">
@@ -112,8 +113,18 @@
         <div class="en prose" lang="en"></div>
       </div>
       <div class="fallback" hidden>部分句已安全回退原文（0 损坏）</div>
+      <form class="editor" hidden>
+        <textarea rows="5" maxlength="200000" required aria-label="校正中文译文" placeholder="输入中文译文"></textarea>
+        <div class="row">
+          <span>保存后用于增量微调</span>
+          <button type="button" class="cancel">取消</button>
+          <button type="submit" class="primary">保存</button>
+        </div>
+      </form>
       <div class="actions row">
         <button class="translate link"><svg class="icon"><use href="#translate"/></svg><span></span></button>
+        <button class="refine link" hidden title="在新的后台对话中精翻">✨ AI 精翻</button>
+        <button class="edit" aria-expanded="false">校正</button>
         <button class="copyZh"><svg class="icon"><use href="#copy"/></svg>复制中</button>
         <button class="copyEn"><svg class="icon"><use href="#copy"/></svg>复制英</button>
         <button class="collapse" hidden><span></span><svg class="icon"><use href="#down"/></svg></button>

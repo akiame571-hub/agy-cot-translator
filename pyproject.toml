@@ -22,6 +22,7 @@ cot-eval = "cot_translator.eval_local:main"
 cot-compare = "cot_translator.colab_jobs.compare_teachers:main"
 cot-distill = "cot_translator.colab_jobs.distill_teacher:main"
 cot-finetune = "cot_translator.colab_jobs.finetune_opus:main"
+cot-tune = "cot_translator.incremental_tune:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

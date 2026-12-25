@@ -4,7 +4,10 @@ import { canTranslate, type Block, type Mode } from "./state.ts";
 function setOutcome(node: HTMLElement, block: Block) {
   let label = "未译";
   let tone = "";
-  if (block.state === "queued") {
+  if (block.state === "refined") {
+    label = block.refinedBy === "manual-edit" ? "已手动校正" : "✨ AI 精翻";
+    tone = "good";
+  } else if (block.state === "queued") {
     label = "翻译中...";
     tone = "busy";
   } else if (block.state === "error") {
@@ -21,7 +24,7 @@ function setOutcome(node: HTMLElement, block: Block) {
     label = block.status === "IN_PROGRESS" ? "生成中..." : block.status;
     tone = block.status === "ERROR" ? "error" : "warn";
   }
-  if (block.pendingFull || block.truncated) {
+  if (block.state !== "refined" && (block.pendingFull || block.truncated)) {
     label = "截断待补全";
     tone = "warn";
   }
@@ -55,6 +58,11 @@ export function makeCard(
   mode: Mode,
   translate: () => void,
   notice: (message: string) => void,
+  actions: {
+    refine?: () => Promise<void>;
+    save: (zh: string) => Promise<void>;
+    close: () => void;
+  },
   collapsed?: boolean,
 ): HTMLElement {
   const template = document.querySelector<HTMLTemplateElement>("#card")!;
@@ -90,6 +98,58 @@ export function makeCard(
     ? "重翻" : mode === "zh" ? "点击翻译" : "翻译";
   action.disabled = !canTranslate(block);
   action.onclick = translate;
+  const refine = find<HTMLButtonElement>(".refine");
+  refine.hidden = !actions.refine || !block.en.trim();
+  refine.disabled = !!block.previewTruncated;
+  refine.onclick = async () => {
+    if (!actions.refine || refine.disabled) return;
+    refine.disabled = true;
+    try {
+      await actions.refine();
+      notice("已派发后台 AI 精翻，完成后自动更新");
+    } catch (error) {
+      notice(error instanceof Error ? error.message : "派发精翻失败");
+    } finally {
+      refine.disabled = false;
+    }
+  };
+  const edit = find<HTMLButtonElement>(".edit");
+  const editor = find<HTMLFormElement>(".editor");
+  const field = find<HTMLTextAreaElement>("textarea");
+  const cancel = find<HTMLButtonElement>(".cancel");
+  const submit = find<HTMLButtonElement>("button[type=submit]");
+  edit.disabled = !!block.previewTruncated;
+  function toggleEditor(open: boolean) {
+    editor.hidden = !open;
+    edit.setAttribute("aria-expanded", String(open));
+    if (open) {
+      field.value = block.zh ?? "";
+      field.focus();
+    } else {
+      edit.focus();
+      actions.close();
+    }
+  }
+  edit.onclick = () => toggleEditor(editor.hidden);
+  cancel.onclick = () => toggleEditor(false);
+  editor.onsubmit = async event => {
+    event.preventDefault();
+    if (!field.value.trim()) {
+      notice("译文不能为空");
+      field.focus();
+      return;
+    }
+    if (submit.disabled) return;
+    edit.disabled = cancel.disabled = submit.disabled = field.readOnly = true;
+    try {
+      await actions.save(field.value);
+      toggleEditor(false);
+    } catch (error) {
+      notice(error instanceof Error ? error.message : "保存校正失败");
+    } finally {
+      edit.disabled = cancel.disabled = submit.disabled = field.readOnly = false;
+    }
+  };
   for (const [selector, text] of [[".copyZh", block.zh], [".copyEn", block.en]] as const) {
     const copy = find<HTMLButtonElement>(selector);
     copy.disabled = text === null;

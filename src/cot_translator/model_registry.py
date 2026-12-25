@@ -79,7 +79,9 @@ class ModelRegistry:
 
     def discover(self):
         candidates = {}
-        for folder, _, files in os.walk(self.root):
+        for folder, dirs, files in os.walk(self.root):
+            # A converter may have written all six artifacts before validation.
+            dirs[:] = [name for name in dirs if not name.endswith(".staging")]
             if not set(REQUIRED_FILES).issubset(files):
                 continue
             path = Path(folder).resolve()

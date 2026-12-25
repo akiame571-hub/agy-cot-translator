@@ -21,7 +21,7 @@
 body { margin: 0; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: 100dvh; overflow: hidden; }
 body:has(> #suggestion:not([hidden])) { grid-template-rows: auto auto minmax(0, 1fr) auto; }
 body > * { min-width: 0; }
-button, input, select { color: inherit; font: inherit; accent-color: var(--accent); }
+button, input, select, textarea { color: inherit; font: inherit; accent-color: var(--accent); }
 button, select { cursor: pointer; }
 button {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
@@ -31,7 +31,7 @@ button {
 button:hover:enabled { background: var(--surface); color: var(--ink); }
 button:active:enabled { background: var(--tint); }
 button:disabled { cursor: default; opacity: .46; }
-button:focus-visible, select:focus-visible, .search:focus-within {
+button:focus-visible, select:focus-visible, textarea:focus-visible, .search:focus-within {
   outline: 2px solid var(--accent); outline-offset: 1px;
 }
 .icon { width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.65; stroke-linejoin: round; stroke-linecap: round; fill: none; flex: none; }
@@ -92,6 +92,7 @@ header { border-bottom: 1px solid var(--line); }
 #models, #idle { width: 100%; margin: 0; }
 #models { background: var(--surface); border-radius: 6px; border: 1px solid var(--line); padding: 6px; }
 #seconds { color: var(--accent); }
+#feedback { color: var(--muted); font-size: 12px; margin: 13px 0 0; padding-top: 10px; border-top: 1px solid var(--line); }
 
 main { position: relative; background: color-mix(in srgb, var(--surface) 75%, var(--bg)); }
 #stream { height: 100%; overflow: auto; overflow-anchor: none; outline-offset: -2px; padding: 0 var(--pad) 12px; }
@@ -136,6 +137,14 @@ pre code { font-size: inherit; padding: 0; }
 .actions { gap: 1px; margin: 0 -5px; flex-wrap: wrap; }
 .actions button { padding: 4px 6px; gap: 4px; }
 .actions .icon { width: 14px; height: 14px; }
+.actions .refine, .actions .edit[aria-expanded=true] { color: var(--accent); font-weight: 600; }
+.editor { margin: 10px 0 6px; }
+.editor textarea {
+  display: block; resize: vertical; width: 100%; min-height: 72px; line-height: 1.65;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 7px; padding: 8px;
+}
+.editor .row { margin-top: 6px; gap: 4px; }
+.editor span { margin-right: auto; font-size: 11px; color: var(--muted); }
 .collapse { margin-left: auto; }
 .collapse[aria-expanded=true] .icon { transform: rotate(180deg); }
 .link { color: var(--accent); }

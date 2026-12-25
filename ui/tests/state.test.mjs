@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyChanges, emptyTimeline, mergePage, ordered, pageCandidates, PanelBinding } from "../src/state.ts";
+import { applyChanges, emptyTimeline, mergePage, ordered, pageCandidates, PanelBinding, refinementMessage } from "../src/state.ts";
 
 const running = cid => ({ cid, title: "Conversation " + cid, runState: "RUN_STATE_RUNNING" });
 
@@ -131,4 +131,32 @@ test("one-click translation selects up to eight eligible visible items", () => {
   const eligible = Array.from({ length: 10 }, (_, i) => block(i + 10));
   assert.deepEqual(pageCandidates([...ineligible, ...eligible]), eligible.slice(0, 8));
   assert.equal(pageCandidates([block(1, { status: "ERROR" }), block(2, { status: "CANCELED" })]).length, 2);
+});
+
+test("AI refinement sends an isolated exact source with an unambiguous outer fence", () => {
+  const en = " Review the output.\r\n```py\nprint('data')\n```\n\nKeep this line. ";
+  const request = refinementMessage("current", block(2, { en }));
+  assert.deepEqual(request._meta, { "com.google.antigravity/message": { target: "new" } });
+  assert.equal(request.role, "user");
+  const [{ type, text }] = request.content;
+  assert.equal(type, "text");
+  assert.ok(text.startsWith("[COT_REFINE_TASK]\n"));
+  assert.ok(text.includes("cot_save_refined"));
+  assert.ok(text.endsWith("````text\n" + en + "\n````"));
+  const args = JSON.parse(text.split("\n").find(line => line.startsWith("{")));
+  assert.deepEqual({ ...args, zh: "" }, {
+    cid: "current", block_id: "2", rev: "r1", zh: "", source_tag: "ai-refine", save_for_finetune: true,
+  });
+});
+
+test("empty and clipped prompts cannot be dispatched", () => {
+  assert.throws(() => refinementMessage("a", block(1, { en: " \n " })));
+  assert.throws(() => refinementMessage("a", block(1, { previewTruncated: true })));
+});
+
+test("a polled older correction replaces the card and skips automatic page translation", () => {
+  const correction = block(4, { state: "refined", zh: "已校正", refinedBy: "manual-edit" });
+  const next = mergePage(initial(), page([correction]));
+  assert.equal(next.blocks.get("4").refinedBy, "manual-edit");
+  assert.deepEqual(pageCandidates(ordered(next.blocks)).map(b => b.id), ["5"]);
 });

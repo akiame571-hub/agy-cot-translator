@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
+from .corpus import HOLDOUT_PREFIXES
 from .runtime_text import DECODING_POLICY_VERSION, PREPROCESS_VERSION
 
 
@@ -38,6 +39,7 @@ class SegmentCache:
         self.lock = threading.Lock()
         self.max_rows = max_rows
         self.hits = self.misses = 0
+        self._refinement_revision = 0
         self.db = sqlite3.connect(data_dir / "cache.sqlite3", check_same_thread=False)
         try:
             if self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
@@ -56,6 +58,18 @@ class SegmentCache:
                     PRIMARY KEY (src_sha256, model_fp, preprocess_ver, policy_ver, beam_mode)
                 );
                 CREATE INDEX IF NOT EXISTS last_used ON segment_cache(last_used_at);
+                CREATE TABLE IF NOT EXISTS refined_blocks (
+                    cid TEXT NOT NULL, block_id TEXT NOT NULL, rev TEXT NOT NULL,
+                    zh TEXT NOT NULL, source_tag TEXT NOT NULL, created_at INTEGER NOT NULL,
+                    PRIMARY KEY (cid, block_id, rev)
+                );
+                CREATE TABLE IF NOT EXISTS feedback_pairs (
+                    block_id TEXT NOT NULL, rev TEXT NOT NULL, cid_hash TEXT NOT NULL,
+                    domain TEXT NOT NULL, src_en TEXT NOT NULL, nmt_zh TEXT,
+                    refined_zh TEXT NOT NULL, source_tag TEXT NOT NULL,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (block_id, rev)
+                );
             """)
         except BaseException:
             self.db.close()
@@ -100,9 +114,75 @@ class SegmentCache:
     def _rows(self):
         return self.db.execute("SELECT count(*) FROM segment_cache").fetchone()[0]
 
+    def get_refined(self, cid: str, block_id: str, rev: str) -> dict | None:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT zh, source_tag, created_at FROM refined_blocks WHERE cid=? AND block_id=? AND rev=?",
+                (cid, block_id, rev),
+            ).fetchone()
+        if row is not None:
+            return {"zh": row[0], "sourceTag": row[1], "createdAt": row[2]}
+        return None
+
+    def save_refined(self, cid: str, block_id: str, rev: str, src_en: str, nmt_zh: str | None,
+                     refined_zh: str, domain: str, *, source_tag="ai-refine", save_for_finetune=True) -> dict:
+        if source_tag not in ("ai-refine", "manual-edit") or not refined_zh.strip():
+            raise ValueError("Invalid refinement source or empty translation")
+        # A hash cannot be checked against a conversation prefix after the
+        # display override has been cleared. Enforce the split before hashing.
+        eligible = save_for_finetune and not cid.casefold().startswith(HOLDOUT_PREFIXES)
+        cid_hash = hashlib.sha256(cid.encode()).hexdigest()
+        with self.lock, self.db:
+            self._refinement_revision += 1
+            now = time.time_ns()
+            self.db.execute("""
+                INSERT INTO refined_blocks VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cid, block_id, rev) DO UPDATE SET
+                    zh=excluded.zh, source_tag=excluded.source_tag, created_at=excluded.created_at
+            """, (cid, block_id, rev, refined_zh, source_tag, now))
+            if eligible:
+                self.db.execute("""
+                    INSERT INTO feedback_pairs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(block_id, rev) DO UPDATE SET
+                        refined_zh=excluded.refined_zh, updated_at=excluded.updated_at,
+                        source_tag=excluded.source_tag, nmt_zh=coalesce(excluded.nmt_zh, feedback_pairs.nmt_zh)
+                """, (block_id, rev, cid_hash, domain, src_en, nmt_zh, refined_zh, source_tag, now, now))
+        return {"zh": refined_zh, "sourceTag": source_tag, "createdAt": now}
+
+    def clear_refined(self, cid: str, block_id: str, rev: str):
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM refined_blocks WHERE cid=? AND block_id=? AND rev=?",
+                            (cid, block_id, rev))
+            self._refinement_revision += 1
+
+    def refinement_version(self):
+        # PRAGMA data_version advances on writes made by other MCP processes.
+        with self.lock:
+            return self._refinement_revision, self.db.execute("PRAGMA data_version").fetchone()[0]
+
+    def list_feedback(self, limit=None) -> list[dict]:
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ValueError("limit must be a nonnegative integer")
+        with self.lock:
+            cursor = self.db.execute(
+                "SELECT * FROM feedback_pairs ORDER BY updated_at DESC, block_id, rev LIMIT ?",
+                (-1 if limit is None else limit,),
+            )
+            cursor.row_factory = sqlite3.Row
+            rows = cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    def _feedback_count(self):
+        return self.db.execute("SELECT count(*) FROM feedback_pairs").fetchone()[0]
+
+    def feedback_count(self) -> int:
+        with self.lock:
+            return self._feedback_count()
+
     def stats(self):
         with self.lock:
-            return {"cacheHits": self.hits, "cacheMisses": self.misses, "cacheRows": self._rows()}
+            return {"cacheHits": self.hits, "cacheMisses": self.misses, "cacheRows": self._rows(),
+                    "feedbackCount": self._feedback_count()}
 
     def close(self):
         with self.lock:

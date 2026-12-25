@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from cot_translator.cache import SegmentCache
 from cot_translator.mcp_server import MIME, PROTOCOLS, URI, App, Transport
 from cot_translator.model_registry import REQUIRED_FILES
 from cot_translator.win32_native import ProcessHandle
@@ -299,6 +300,96 @@ def test_pagination_anchor_ignores_completion_from_another_page(app, transcript)
     assert not third["hasOlder"] and not third["catchingUp"] and not third["hasMore"]
 
 
+def test_model_save_poll_manual_edit_and_force_nmt(app, transcript):
+    transcript.write_bytes(event("Review the code."))
+    first = app.poll({"viewId": "a"})
+    block, = first["changes"]
+    app.tick()
+    args = dict(cid="sample", block_id=block["id"], rev=block["rev"], zh="检查代码。")
+    sequence = app.sequence
+    saved = app.call({"name": "cot_save_refined", "arguments": args})["structuredContent"]
+    assert saved == {"saved": True, "cid": "sample", "block_id": block["id"], "rev": block["rev"],
+                     "sourceTag": "ai-refine", "feedbackCount": 1, "codeSpanWarning": False}
+    assert app.sequence == sequence + 1
+    row, = app.cache.list_feedback()
+    assert row["nmt_zh"] == "已翻译。" and row["domain"] == "swe/debug"
+    second = app.poll({"viewId": "a", "cursor": first["cursor"]})
+    refined, = second["changes"]
+    assert refined["state"] == "refined" and refined["zh"] == args["zh"] and refined["fallbacks"] == 0
+    assert refined["refinedBy"] == "ai-refine" and second["server"]["feedbackCount"] == 1
+    app.call({"name": "cot_save_refined", "arguments": dict(args, source_tag="manual-edit")})
+    manual, = app.poll({"viewId": "a", "cursor": second["cursor"]})["changes"]
+    assert manual["refinedBy"] == "manual-edit"
+    request = {"viewId": "a", "cid": "sample", "blocks": [{"id": block["id"], "rev": block["rev"]}]}
+    assert app.translate(request)["results"][0]["state"] == "refined"
+    assert app.translate(dict(request, force=True))["accepted"] == 1
+    assert app.cache.get_refined("sample", block["id"], block["rev"]) is None
+    app.tick()
+    done, = app.poll({"viewId": "a"})["changes"]
+    assert done["state"] == "done" and done["zh"] == "已翻译。"
+    assert app.cache.feedback_count() == 1
+
+
+def test_refine_does_not_require_model_and_fence_warning_is_soft(app, transcript):
+    app.fp = None
+    transcript.write_bytes(event("Review this.\n~~~py\nx = 1\n~~~"))
+    block, = app.poll({"viewId": "a"})["changes"]
+    args = {"cid": "sample", "block_id": block["id"], "rev": block["rev"],
+            "zh": "检查。", "save_for_finetune": False}
+    saved = app.call({"name": "cot_save_refined", "arguments": args})["structuredContent"]
+    assert saved["codeSpanWarning"] and saved["saved"] and saved["feedbackCount"] == 0
+    assert app.poll({"viewId": "b"})["changes"][0]["state"] == "refined"
+    assert app.manager.completed.empty()
+
+
+@pytest.mark.parametrize("bad", [
+    {"zh": " \n\t"}, {"zh": ""}, {"zh": "长" * 200001}, {"rev": "old"}, {"cid": "other"},
+    {"block_id": "other"}, {"source_tag": "spoof"}, {"save_for_finetune": 1}, {"src_en": "spoof"},
+], ids=["blank", "empty", "too-long", "stale", "other-cid", "other-id", "tag", "bool", "extra"])
+def test_refine_validation_rejects_spoofed_or_stale_writes(app, transcript, bad):
+    block, = app.poll({"viewId": "a"})["changes"]
+    args = dict(cid="sample", block_id=block["id"], rev=block["rev"], zh="检查。")
+    with pytest.raises(ValueError):
+        app.call({"name": "cot_save_refined", "arguments": {**args, **bad}})
+    assert app.cache.feedback_count() == 0
+    assert app.cache.get_refined("sample", block["id"], block["rev"]) is None
+
+
+def test_external_refinement_of_older_card_arrives_on_live_poll(app, transcript, work_dir):
+    app.settings["autoTranslate"] = False
+    transcript.write_bytes(event("First.") + event("Second.", step=2))
+    first = app.poll({"viewId": "a", "limit": 2})
+    old = first["changes"][0]
+    cache = SegmentCache(work_dir / "data")
+    try:
+        cache.save_refined("sample", old["id"], old["rev"], old["en"], None, "第一项。", "general")
+    finally:
+        cache.close()
+    result = app.poll({"viewId": "a", "limit": 1, "cursor": first["cursor"]})
+    change, = result["changes"]
+    assert change["id"] == old["id"] and change["state"] == "refined"
+    assert result["server"]["feedbackCount"] == 1
+
+
+def test_refine_helpers_never_appear_in_picker_or_follow_targets(app, transcript, monkeypatch):
+    logs = app.tracker.brain_dir / "helper" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    path = logs / "transcript.jsonl"
+    marker = b'{"type":"USER_INPUT","content":"<USER_REQUEST> [COT_REFINE_TASK] translate"}\n'
+    path.write_bytes(b"{}\n" + marker + event("Translate."))
+    with transcript.open("ab") as stream:
+        stream.write(marker)
+    monkeypatch.setattr(app.tracker.service, "get", lambda: {
+        "helper": {"runState": "RUN_STATE_RUNNING", "title": "External title"},
+    })
+    for include in (False, True):
+        rows = app.tracker.scan(force=True)
+        assert rows["helper"].is_subagent and not rows["sample"].is_subagent
+        assert app.tracker.latest_top() == "sample" and app.tracker.active_other("sample") is None
+        assert [r["cid"] for r in app.conversations({"includeSubagents": include})["conversations"]] == ["sample"]
+        assert app.poll({"viewId": "main", "follow": True})["suggestedActive"] is None
+
+
 def test_catch_up_poll_interval_is_independent_of_older_pages(app, transcript):
     app.settings["autoTranslate"] = False
     transcript.write_bytes(b"{}\n" * 511 + event("First.") + event("Second.", step=2))
@@ -337,9 +428,11 @@ def test_initialize_batch_resources_metadata_and_eof(work_dir, version):
             assert batch["error"]["code"] == -32600
         tools = client.rpc("tools/list")["tools"]
         assert [t["name"] for t in tools] == [
-            "open_cot_translator", "cot_conversations", "cot_poll", "cot_translate", "cot_settings", "cot_unload",
+            "open_cot_translator", "cot_conversations", "cot_poll", "cot_translate", "cot_save_refined",
+            "cot_settings", "cot_unload",
         ]
-        assert all(t["_meta"] == {"ui": {"visibility": ["app"]}} for t in tools[1:])
+        assert tools[4]["_meta"] == {}
+        assert all(t["_meta"] == {"ui": {"visibility": ["app"]}} for t in tools[1:4] + tools[5:])
         assert tools[0]["_meta"]["ui"] == {"resourceUri": URI}
         assert tools[0]["_meta"]["com.google.antigravity/ui"]["entrypoints"] == [
             {"type": "aux_pane", "title": "思维链翻译", "hideFloatingComposer": True},

@@ -1,10 +1,13 @@
+import hashlib
 import os
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 from cot_translator import protect, runtime_text
 from cot_translator.cache import RevisionConflict, SegmentCache, SettingsStore, cache_key
+from cot_translator.corpus import HOLDOUT_PREFIXES
 from cot_translator.model_registry import REQUIRED_FILES, ModelRegistry, fingerprint
 
 
@@ -69,7 +72,7 @@ def test_wal_cache_reuses_masked_results_and_evicts(work_dir):
         assert gpu.render(cached["masked_zh"]) == "检查 GPU。"
         assert cache.get(cache_key(cpu.masked, "other", 2)) is None
         assert cache.get(cache_key(cpu.masked, "fp", 4)) is None
-        assert cache.stats() == {"cacheHits": 1, "cacheMisses": 3, "cacheRows": 1}
+        assert cache.stats() == {"cacheHits": 1, "cacheMisses": 3, "cacheRows": 1, "feedbackCount": 0}
         k2, k3 = (cache_key(t, "fp", 2) for t in ("Other", "Next"))
         cache.put(k2, result)
         cache.get(key)
@@ -104,6 +107,56 @@ def test_settings_atomic_retry_and_revision(work_dir, monkeypatch):
     assert store.read() == saved
     assert not list(work_dir.glob(".settings-*"))
     assert store.update({"idleTimeoutSec": 1000})["idleTimeoutSec"] == 300
+
+
+def test_refinements_are_revision_scoped_and_feedback_survives_force_and_reopen(work_dir):
+    cache = SegmentCache(work_dir)
+    cid = "private-conversation"
+    try:
+        saved = cache.save_refined(cid, "b", "r", "Example", "初译", "精翻", "general")
+        assert saved == cache.get_refined(cid, "b", "r")
+        assert saved["zh"] == "精翻" and saved["sourceTag"] == "ai-refine"
+        assert cache.get_refined("other", "b", "r") is None
+        assert cache.get_refined(cid, "b", "later") is None
+        initial, = cache.list_feedback()
+        assert initial["cid_hash"] == hashlib.sha256(cid.encode()).hexdigest()
+        assert cid not in str(initial) and "cid" not in initial
+        cache.save_refined(cid, "b", "r", "Example", None, "校正", "general", source_tag="manual-edit")
+        updated, = cache.list_feedback(limit=1)
+        assert updated["created_at"] == initial["created_at"]
+        assert updated["updated_at"] >= initial["updated_at"] and updated["nmt_zh"] == "初译"
+        assert updated["refined_zh"] == "校正" and updated["source_tag"] == "manual-edit"
+        cache.save_refined(cid, "b", "r2", "New example", None, "新版", "general", save_for_finetune=False)
+        assert cache.feedback_count() == cache.stats()["feedbackCount"] == 1
+        assert cache.list_feedback(0) == []
+        cache.clear_refined(cid, "b", "r")
+        assert not cache.db.in_transaction
+    finally:
+        cache.close()
+    cache = SegmentCache(work_dir)
+    try:
+        assert cache.get_refined(cid, "b", "r") is None
+        assert cache.get_refined(cid, "b", "r2")["zh"] == "新版"
+        assert cache.list_feedback() == [updated]
+    finally:
+        cache.close()
+
+
+def test_holdout_is_display_only_and_failed_feedback_rolls_back_override(work_dir):
+    cache = SegmentCache(work_dir)
+    try:
+        for prefix in HOLDOUT_PREFIXES:
+            cid = prefix + "-example"
+            cache.save_refined(cid, "b", "r", "Example", None, "精翻", "general")
+            assert cache.get_refined(cid, "b", "r")["zh"] == "精翻"
+        assert cache.feedback_count() == 0
+        cache.db.execute("""CREATE TRIGGER fail_feedback BEFORE INSERT ON feedback_pairs
+                            BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
+        with pytest.raises(sqlite3.IntegrityError):
+            cache.save_refined("c", "b", "r", "Example", None, "精翻", "general")
+        assert cache.get_refined("c", "b", "r") is None and not cache.db.in_transaction
+    finally:
+        cache.close()
 
 
 def make_model(root, name):

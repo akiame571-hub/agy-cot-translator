@@ -3,7 +3,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import { makeCard } from "./cards.ts";
 import {
-  applyChanges, emptyTimeline, mergePage, ordered, pageCandidates, PanelBinding,
+  applyChanges, emptyTimeline, mergePage, ordered, pageCandidates, PanelBinding, refinementMessage,
   type ActiveConversation, type Block, type Mode, type Page, type Settings,
 } from "./state.ts";
 import { callLimit, PollLoop, saveRevision } from "./transport.ts";
@@ -37,7 +37,7 @@ interface WorkerInfo {
 interface PollResult extends PublicState, Page {
   suggestedActive: ActiveConversation | null;
   worker: WorkerInfo;
-  server: { rssMiB: number; cacheHits: number; cacheMisses: number; cacheRows: number };
+  server: { rssMiB: number; cacheHits: number; cacheMisses: number; cacheRows: number; feedbackCount: number };
   catchingUp: boolean;
   hasMore: boolean;
   nextPollMs: number;
@@ -67,6 +67,7 @@ interface Results {
   cot_conversations: Conversations;
   cot_settings: PublicState;
   cot_translate: { accepted: number; cached: number; stale: number; busy: number; results: Block[] };
+  cot_save_refined: { saved: boolean; feedbackCount: number; codeSpanWarning: boolean };
   cot_unload: { worker: WorkerInfo };
 }
 
@@ -203,10 +204,31 @@ function showWorker(worker: Pick<WorkerInfo, "state" | "rssMiB"> & Partial<Worke
 function telemetry(result: PollResult) {
   showWorker(result.worker);
   showModel(result.activeModel, result.worker.computeType);
-  const { rssMiB, cacheHits, cacheMisses, cacheRows } = result.server;
+  const { rssMiB, cacheHits, cacheMisses, cacheRows, feedbackCount } = result.server;
   const hits = Math.round(100 * cacheHits / (cacheHits + cacheMisses || 1));
   byId("server").textContent = `服务 ${Math.round(rssMiB)} MiB · 缓存命中 ${hits}%`;
-  byId("server").title = `${cacheRows} 条缓存 · ${cacheHits} 次命中 · ${cacheMisses} 次未命中`;
+  const feedback = `已积累 ${feedbackCount ?? 0} 条精翻/校正语料，可用于增量微调`;
+  byId("feedback").textContent = feedback;
+  byId("server").title = `${cacheRows} 条缓存 · ${cacheHits} 次命中 · ${cacheMisses} 次未命中\n${feedback}`;
+}
+
+function refinementActions(cid: string, block: Block) {
+  return {
+    refine: app.getHostCapabilities()?.message ? async () => {
+      const request = refinementMessage(cid, block);
+      const result = await app.sendMessage(request as Parameters<App["sendMessage"]>[0]);
+      if (result.isError) throw new Error("宿主拒绝了后台精翻请求");
+    } : undefined,
+    save: async (zh: string) => {
+      const result = await call("cot_save_refined", {
+        cid, block_id: block.id, rev: block.rev, zh, source_tag: "manual-edit", save_for_finetune: true,
+      });
+      if (!result.saved) throw new Error("保存校正失败");
+      notice(result.codeSpanWarning ? "已保存校正，请检查代码块数量" : "已保存校正");
+      void loop.refresh();
+    },
+    close: () => draw(),
+  };
 }
 
 const rendered = new Map<string, { block: Block; node: HTMLElement; mode: Mode }>();
@@ -248,11 +270,14 @@ function draw(reason: "reset" | "older" | "live" | "filter" | "update" = "update
   }
   for (const [index, block] of rows.entries()) {
     let entry = rendered.get(block.id);
-    if (!entry || entry.block !== block || entry.mode !== mode()) {
+    // Keep the live textarea and selection while a pending translation arrives.
+    const editing = entry?.block.rev === block.rev && entry.node.querySelector(".editor:not([hidden])");
+    if (!entry || (!editing && (entry.block !== block || entry.mode !== mode()))) {
       const old = entry?.node;
       const collapsed = old?.querySelector<HTMLElement>(".collapse")?.hidden === false
         ? old.classList.contains("collapsed") : undefined;
-      const node = makeCard(block, mode(), () => void translate([block]), notice, collapsed);
+      const node = makeCard(block, mode(), () => void translate([block]), notice,
+        refinementActions(timeline.cid!, block), collapsed);
       old?.replaceWith(node);
       entry = { node, block, mode: mode() };
       rendered.set(block.id, entry);

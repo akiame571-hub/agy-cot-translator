@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -16,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .cache import CacheKey, RevisionConflict, SegmentCache, SettingsStore, cache_key
+from .corpus import domain_tag
 from .model_registry import ModelRegistry, Selection
 from .protect import verify_placeholders
 from .runtime_text import RuntimeSegment, segment
@@ -68,6 +70,13 @@ TOOLS = [
                    "blocks": {"type": "array", "minItems": 1, "maxItems": 8,
                               "items": _schema({"id": STRING, "rev": STRING}, "id", "rev")}},
                   "viewId", "cid", "blocks")),
+    _tool("cot_save_refined", "保存指定对话与版本的精翻或手动校正译文。",
+          _schema({"cid": STRING, "block_id": STRING, "rev": STRING,
+                   "zh": {"type": "string", "minLength": 1, "maxLength": 200000},
+                   "save_for_finetune": {**BOOL, "default": True},
+                   "source_tag": {"type": "string", "enum": ["ai-refine", "manual-edit"],
+                                  "default": "ai-refine"}},
+                  "cid", "block_id", "rev", "zh"), {}),
     _tool("cot_settings", "保存面板和模型设置。",
           _schema({"expectedRevision": {"type": "integer", "minimum": 0},
                    "patch": _schema({"displayMode": MODE, "autoFollow": BOOL, "autoTranslate": BOOL,
@@ -80,6 +89,19 @@ TOOLS = [
 
 def _encode(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _fence_count(text):
+    count = 0
+    opening = None
+    for match in re.finditer(r"(?m)^[ \t]*(`{3,}|~{3,})(.*)$", text):
+        marker, suffix = match.groups()
+        if opening is None:
+            opening = marker
+            count += 1
+        elif marker.startswith(opening) and not suffix.strip():
+            opening = None
+    return count, opening is not None
 
 
 def _validate(value, schema):
@@ -113,6 +135,7 @@ class View:
     generation: int = -1
     cursor: str | None = None
     seen: dict = field(default_factory=dict)
+    refinement_version: tuple | None = None
     touched: float = field(default_factory=time.monotonic)
 
     def resolve_cid(self, tracker: ConversationTracker, cid: str | None, follow: bool) -> str | None:
@@ -140,6 +163,7 @@ class Translation:
     explicit: bool
     requested_beam: int
     provisional: bool
+    forced: bool = False
     results: dict = field(default_factory=dict)
     submitted: set = field(default_factory=set)
     state: str = "queued"
@@ -270,7 +294,7 @@ class App:
         parts = segment(block.en)
         keys = [None if p.skip_inference else cache_key(p.masked, self.fp, beam) for p in parts]
         item = Translation(Tag(self.manager.model_generation, block.id, block.rev), parts, keys,
-                           explicit, beam, provisional=provisional)
+                           explicit, beam, provisional=provisional, forced=force)
         self.translations[block.id] = item
         if not force:
             for key in dict.fromkeys(keys):
@@ -345,7 +369,7 @@ class App:
         query = args.get("query", "").casefold()
         matches = []
         for row in self.tracker.scan().values():
-            if row.is_subagent and not args.get("includeSubagents"):
+            if row.is_refine_task or (row.is_subagent and not args.get("includeSubagents")):
                 continue
             if query and query not in (row.cid + " " + row.describe()["title"]).casefold():
                 continue
@@ -355,9 +379,10 @@ class App:
         return {"conversations": page, "cursor": cursor, "hasMore": cursor is not None,
                 "suggestedCid": self.tracker.latest_top()}
 
-    def _change(self, block):
+    def _change(self, cid, block):
+        refined = self.cache.get_refined(cid, block.id, block.rev)
         item = self.translations.get(block.id)
-        return {
+        change = {
             "op": "upsert", "id": block.id, "rev": block.rev, "step": block.step_index,
             "createdAt": block.created_at, "status": block.status, "model": block.model,
             "truncated": block.truncated, "pendingFull": block.pending_full, "en": block.en,
@@ -365,6 +390,51 @@ class App:
             "beamUsed": item.beam if item else None, "fallbacks": item.fallbacks if item else 0,
             "ms": round(item.ms, 2) if item else 0,
         }
+        if refined and not (item and item.forced and item.state == "queued"):
+            change.update(zh=refined["zh"], state="refined", refinedBy=refined["sourceTag"],
+                          fallbacks=0, beamUsed=None, ms=0)
+        return change
+
+    def save_refined(self, args):
+        cid, block_id, rev, zh = (args[key] for key in ("cid", "block_id", "rev", "zh"))
+        if not zh.strip():
+            raise ValueError("The Chinese translation cannot be blank")
+        reader = self._reader(cid)
+        # A new background host may not have polled this long transcript yet.
+        while block_id not in reader.blocks and reader.has_more:
+            offset = reader.tail.committed_offset
+            reader = self._reader(cid)
+            if reader.tail.committed_offset <= offset:
+                break
+        block = reader.blocks.get(block_id)
+        if not block or block.id != block_id:
+            raise ValueError("Unknown block_id for this conversation")
+        if block.rev != rev:
+            raise ValueError("Stale block revision. Refresh the original before saving.")
+        item = self.translations.get(block_id)
+        nmt_zh = item.zh if item and item.tag.rev == rev else None
+        if nmt_zh is None and self.fp:
+            # Another MCP process may already have cached a complete NMT result.
+            pieces = []
+            for part in segment(block.en):
+                if part.skip_inference:
+                    pieces.append(part.render())
+                    continue
+                cached = self.cache.get(cache_key(part.masked, self.fp, self.settings["beamMode"]))
+                if not cached:
+                    break
+                pieces.append(part.render(cached["masked_zh"]))
+            else:
+                nmt_zh = "".join(pieces)
+        refined = self.cache.save_refined(
+            cid, block_id, rev, block.en, nmt_zh, zh, domain_tag(block.en),
+            source_tag=args.get("source_tag", "ai-refine"),
+            save_for_finetune=args.get("save_for_finetune", True),
+        )
+        self.sequence += 1
+        return {"saved": True, "cid": cid, "block_id": block_id, "rev": rev,
+                "sourceTag": refined["sourceTag"], "feedbackCount": self.cache.feedback_count(),
+                "codeSpanWarning": _fence_count(block.en) != _fence_count(zh)}
 
     def poll(self, args):
         view = self.views.setdefault(args["viewId"], View())
@@ -388,9 +458,12 @@ class App:
             end = ids.index(args["before"])
         start = max(0, end - args.get("limit", 24))
         window = ids[start:end]
+        refinement_version = self.cache.refinement_version()
         if self.settings["autoTranslate"]:
             for identity in reversed(window):
-                self._start(blocks[identity], self.settings["beamMode"])
+                block = blocks[identity]
+                if not self.cache.get_refined(cid, identity, block.rev):
+                    self._start(block, self.settings["beamMode"])
         worker = self.manager.status()
         catching_up = bool(reader and reader.has_more)
         next_poll_ms = 300 if worker["state"] in ("starting", "busy") else 900
@@ -417,12 +490,12 @@ class App:
         # even after the view resumes polling the latest page.
         watch = dict.fromkeys(reversed(window))
         for identity, signature in view.seen.items():
-            if identity in blocks and signature[2] == "queued":
+            if identity in blocks and (signature[2] == "queued" or refinement_version != view.refinement_version):
                 watch[identity] = None
         for index, identity in enumerate(watch):
-            change = self._change(blocks[identity])
+            change = self._change(cid, blocks[identity])
             signature = (change["rev"], change["status"], change["state"], change["pendingFull"],
-                         change["zh"], change["beamUsed"], change["ms"])
+                         change["zh"], change["beamUsed"], change["ms"], change.get("refinedBy"))
             if signature == view.seen.get(identity):
                 continue
             cost = len(_encode(change)) + 1
@@ -444,6 +517,8 @@ class App:
             upserts.append(change)
             view.seen[identity] = signature
             budget -= cost
+        else:
+            view.refinement_version = refinement_version
         token = f"{cid}|{generation}|{offset}|{self.sequence}|{self.manager.model_generation}|{len(view.seen)}"
         view.cursor = hashlib.sha256(token.encode()).hexdigest()[:32]
         data.update(cursor=view.cursor, changes=changes + upserts[::-1], before=before)
@@ -457,11 +532,18 @@ class App:
             if not block or block.rev != request["rev"]:
                 counts["stale"] += 1
                 continue
-            outcome = self._start(block, args.get("beam", self.settings["beamMode"]),
-                                  explicit=True, force=args.get("force", False))
+            force = args.get("force", False)
+            if not force and self.cache.get_refined(reader.cid, block.id, block.rev):
+                outcome = "cached"
+            else:
+                outcome = self._start(block, args.get("beam", self.settings["beamMode"]),
+                                      explicit=True, force=force)
+            if force and outcome in ("accepted", "cached"):
+                self.cache.clear_refined(reader.cid, block.id, block.rev)
+                self.sequence += 1
             counts[outcome] += 1
             if outcome == "cached":
-                counts["results"].append(self._change(block))
+                counts["results"].append(self._change(reader.cid, block))
         return counts
 
     def update_settings(self, args):
@@ -499,6 +581,7 @@ class App:
         _validate(args, tool["inputSchema"])
         handlers = {"open_cot_translator": self.open, "cot_conversations": self.conversations,
                     "cot_poll": self.poll, "cot_translate": self.translate,
+                    "cot_save_refined": self.save_refined,
                     "cot_settings": self.update_settings, "cot_unload": self.unload}
         payload = handlers[name](args)
         text = "已打开离线思维链翻译面板。" if name == "open_cot_translator" else "OK"
