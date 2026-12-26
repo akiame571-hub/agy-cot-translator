@@ -35,6 +35,7 @@ interface WorkerInfo {
   privateMiB: number;
 }
 interface PollResult extends PublicState, Page {
+  hostCid?: string | null;
   suggestedActive: ActiveConversation | null;
   worker: WorkerInfo;
   server: { rssMiB: number; cacheHits: number; cacheMisses: number; cacheRows: number; feedbackCount: number };
@@ -46,6 +47,7 @@ interface OpenResult {
   serverVersion: string;
   bound: boolean;
   cid: string | null;
+  hostCid?: string | null;
   suggestedCid: string | null;
   settings: Omit<PublicState["settings"], "modelSelection">;
   activeModel: ActiveModel;
@@ -263,8 +265,11 @@ function visibleBlocks() {
   for (const node of cards.children) {
     const rect = node.getBoundingClientRect();
     if (rect.top >= bounds.bottom) break;
+    if (rect.bottom <= bounds.top) continue;
+    const overlap = Math.min(rect.bottom, bounds.bottom) - Math.max(rect.top, bounds.top);
+    if (rect.height !== 0 && overlap < Math.min(24, Math.max(1, rect.height * 0.25))) continue;
     const block = timeline.blocks.get((node as HTMLElement).dataset.id!);
-    if (rect.bottom > bounds.top && block) blocks.push(block);
+    if (block) blocks.push(block);
   }
   return blocks;
 }
@@ -418,6 +423,14 @@ async function poll(): Promise<number> {
   try {
     const result = await call("cot_poll", args);
     if (route !== navigation || document.hidden || !connected) return 0;
+    if (binding.acceptPoll(result.cid, result.suggestedActive, result.hostCid)) {
+      resetNavigation();
+      timeline = emptyTimeline();
+      showConversation();
+      showSuggestion();
+      draw("reset");
+      return 0;
+    }
     const changed = result.cid !== timeline.cid;
     const previousMode = mode();
     applySettings(result);
@@ -432,7 +445,6 @@ async function poll(): Promise<number> {
     lastGeneration = result.modelGeneration;
     lastBeam = result.settings.beamMode;
     timeline = mergePage(timeline, result, older);
-    binding.acceptPoll(timeline.cid, result.suggestedActive);
     showSuggestion();
     if (changed) {
       resetNavigation();
@@ -605,7 +617,9 @@ app.ontoolresult = result => {
     showWorker(open.worker);
     syncControls();
   }
-  navigate(open.cid ?? open.suggestedCid, open.bound === true);
+  const cid = open.cid ?? open.suggestedCid;
+  if (open.hostCid && cid === open.hostCid && (binding.explicitBound || binding.followActive)) return;
+  navigate(cid, open.bound === true);
 };
 app.onhostcontextchanged = theme;
 function deactivate() {

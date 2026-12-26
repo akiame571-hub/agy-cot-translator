@@ -191,6 +191,44 @@ def test_open_in_second_tab_does_not_retarget_first_unbound_view(app, other_tab)
     assert app.poll({"viewId": "viewA", "cursor": first["cursor"]})["cid"] == "sample"
 
 
+@pytest.mark.parametrize("meta", [
+    {"com.google.antigravity/conversationId": " other ", "conversationId": "sample"},
+    {"conversationId": "other", "sessionId": "sample"},
+    {"sessionId": "other"},
+    {"com.google.antigravity": {"conversationId": "other", "sessionId": "sample"}},
+    {"com.google.antigravity": {"sessionId": "other"}},
+    {"com.google.antigravity/conversationId": 42, "conversationId": " ", "sessionId": "x" * 257,
+     "com.google.antigravity": {"conversationId": [], "sessionId": " other "}},
+])
+def test_open_and_poll_use_meta_conversation_id(app, other_tab, monkeypatch, meta):
+    def call(name, **args):
+        return app.call({"name": name, "arguments": args, "_meta": meta})["structuredContent"]
+
+    assert app.tracker.latest_top() == "sample"
+    monkeypatch.setattr(app.tracker, "latest_top", lambda: pytest.fail("unexpected fallback"))
+    opened = call("open_cot_translator")
+    assert opened["bound"] is True
+    assert opened["cid"] == opened["suggestedCid"] == opened["hostCid"] == "other"
+    page = call("cot_poll", viewId="panel")
+    assert page["cid"] == page["hostCid"] == "other"
+    assert [b["en"] for b in page["changes"]] == ["Other tab."]
+
+    explicit = call("open_cot_translator", conversation_id="sample")
+    assert explicit["bound"] is True and explicit["hostCid"] == "other"
+    assert explicit["cid"] == explicit["suggestedCid"] == "sample"
+    picked = call("cot_poll", viewId="panel", cid="sample")
+    assert picked["cid"] == "sample" and picked["hostCid"] == "other"
+    assert call("cot_poll", viewId="panel")["cid"] == "sample"
+    assert call("cot_poll", viewId="panel", active=False)["hostCid"] == "other"
+
+
+@pytest.mark.parametrize("meta", [None, [], "bad", {"com.google.antigravity": 1},
+                                  {"conversationId": " ", "sessionId": "x" * 257}])
+def test_invalid_host_metadata_leaves_open_unbound(app, transcript, meta):
+    opened = app.call({"name": "open_cot_translator", "_meta": meta})["structuredContent"]
+    assert opened["bound"] is False and opened["hostCid"] is None and opened["cid"] == "sample"
+
+
 def test_explicit_open_before_first_transcript_waits_for_that_conversation(app, other_tab):
     other_tab()
     opened = app.open({"conversation_id": "new"})
@@ -218,6 +256,96 @@ def test_waiting_panel_translates_first_thought_written_after_binding(app):
     assert app.translations[block["id"]].origin == "live"
 
 
+def test_open_seeds_only_the_newest_of_100_and_reopens_from_cache_read_only(app, transcript, monkeypatch):
+    transcript.write_bytes(b"".join(event(f"History {i}.", i) for i in range(1, 100))
+                           + event("Newest thought.", 100))
+    args = {"viewId": "a", "limit": 100}
+    page = app.poll(args)
+    rows = page["changes"]
+    assert [b["step"] for b in rows] == list(range(1, 101))
+    assert [b["state"] for b in rows] == ["idle"] * 99 + ["queued"]
+    latest = rows[-1]
+    assert list(app.translations) == [latest["id"]]
+    assert app.translations[latest["id"]].origin == "live"
+    assert app.manager.completed.qsize() == 1
+    app.tick()
+    assert app.cache.stats()["cacheRows"] == 1
+    app.poll({"viewId": "a", "active": False})
+    app._drop(latest["id"])  # Force the next view to hydrate from SQLite.
+    app.cache.db.execute("PRAGMA query_only=ON")
+    monkeypatch.setattr(app, "_start", lambda *a, **kw: pytest.fail("cached card dispatched"))
+    reopened = app.poll({"viewId": "reopened", "limit": 100})
+    assert [b["state"] for b in reopened["changes"]] == ["idle"] * 99 + ["done"]
+    assert reopened["changes"][-1]["zh"] == "已翻译。"
+    assert not app.translations and app.manager.completed.empty()
+    assert reopened["worker"]["pid"] is None and reopened["worker"]["queued"] == 0
+
+
+def test_manual_open_and_refined_latest_never_dispatch(app, transcript, monkeypatch):
+    transcript.write_bytes(event("Older.") + event("Newest.", 2))
+    app.update_settings({"patch": {"autoTranslate": False}})
+    page = app.poll({"viewId": "a"})
+    assert [b["state"] for b in page["changes"]] == ["idle", "idle"]
+    assert not app.translations and app.manager.completed.empty()
+    latest = page["changes"][-1]
+    app.save_refined({"cid": "sample", "block_id": latest["id"], "rev": latest["rev"], "zh": "精翻"})
+    app.update_settings({"patch": {"autoTranslate": True}})
+    app.cache.db.execute("PRAGMA query_only=ON")
+    monkeypatch.setattr(app, "_start", lambda *a, **kw: pytest.fail("refined card dispatched"))
+    page = app.poll({"viewId": "a"})
+    assert [b["state"] for b in page["changes"]] == ["idle", "refined"]
+    assert page["worker"]["pid"] is None and app.manager.completed.empty()
+
+
+def test_return_to_bottom_clears_browse_but_keeps_the_latest_live_translation(app, transcript):
+    transcript.write_bytes(event("Older.", 285) + event("Newest.", 287))
+    first = app.poll({"viewId": "a"})
+    older, newest = first["changes"]
+    seed = app.translations[newest["id"]]
+    browsing = app.poll({"viewId": "a", "cursor": first["cursor"], "browse": [ref(newest), ref(older)]})
+    assert app.translations[older["id"]].origin == "browse"
+    bottom = app.poll({"viewId": "a", "cursor": browsing["cursor"]})
+    assert list(app.translations) == [newest["id"]]
+    assert app.translations[newest["id"]] is seed and seed.origin == "live"
+    app.tick()
+    done = app.poll({"viewId": "a", "cursor": bottom["cursor"]})
+    assert [(b["step"], b["state"]) for b in done["changes"]] == [(287, "done")]
+    assert app.cache.stats()["cacheRows"] == 1
+
+
+def test_in_progress_latest_waits_for_completion_without_seeding_older_done(app, transcript):
+    history = b"".join(event(f"History {i}.", i) for i in range(1, 100))
+    transcript.write_bytes(history + event("Working.", 100, status="IN_PROGRESS"))
+    args = {"viewId": "a", "limit": 100}
+    page = app.poll(args)
+    assert [b["state"] for b in page["changes"]] == ["idle"] * 100
+    assert not app.translations and app.manager.completed.empty()
+    transcript.write_bytes(history + event("Finished.", 100))
+    done = app.poll(args)["changes"]
+    assert [b["state"] for b in done] == ["idle"] * 99 + ["queued"]
+    assert list(app.translations) == [done[-1]["id"]] and app.manager.completed.qsize() == 1
+
+
+def test_catch_up_and_before_defer_the_single_seed_until_live_poll(app, transcript):
+    transcript.write_bytes(b"".join(event(f"History {i}.", i) for i in range(1, 100))
+                           + b"{}\n" * 930 + event("Newest thought.", 100))
+    args = {"viewId": "a", "limit": 1}
+    first = app.poll(args)
+    assert first["catchingUp"] and first["changes"][0]["step"] == 99
+    middle = app.poll(dict(args, cursor=first["cursor"], browse=[ref(first["changes"][0])]))
+    assert middle["catchingUp"] and not app.translations and app.manager.completed.empty()
+    older = app.poll(dict(args, cursor=middle["cursor"], before=first["before"]))
+    assert not older["catchingUp"] and older["changes"][0]["step"] == 98
+    assert app.views["a"].seed_latest and not app.translations and app.manager.completed.empty()
+    live = app.poll(dict(args, cursor=older["cursor"]))
+    latest, = live["changes"]
+    assert latest["step"] == 100 and latest["state"] == "queued"
+    assert list(app.translations) == [latest["id"]] and app.manager.completed.qsize() == 1
+    assert not app.views["a"].seed_latest
+    app.poll(dict(args, cursor=live["cursor"], before=live["before"]))
+    assert app.manager.completed.qsize() == 1
+
+
 def test_initial_catch_up_retains_activation_boundary_and_submits_newest_first(app, transcript):
     transcript.write_bytes(b"".join(event(f"History {i}.", i) for i in range(1030)))
     first = app.poll({"viewId": "a", "limit": 1})
@@ -231,22 +359,26 @@ def test_initial_catch_up_retains_activation_boundary_and_submits_newest_first(a
     assert not last["catchingUp"] and last["changes"][0]["step"] == 1101
     blocks = app.readers["sample"].blocks
     assert [blocks[i].step_index for i in app.translations] == [1101, 1100]
+    assert app.manager.completed.qsize() == 2
     assert app.views["a"].baseline_offset == boundary
     assert all(t.origin == "live" for t in app.translations.values())
 
 
-def test_historical_truncation_stays_idle_but_new_truncation_resolves_live(app, transcript):
-    transcript.write_bytes(event("Check...today.", truncated_fields=["thinking"]))
+def test_only_seeded_and_new_truncated_cards_resolve_live(app, transcript):
+    transcript.write_bytes(event("Check...today.", truncated_fields=["thinking"])
+                           + event("Seed...this.", 2, truncated_fields=["thinking"]))
     first = app.poll({"viewId": "a"})
-    append(transcript, event("Review...now.", 2, truncated_fields=["thinking"]))
+    assert list(app.views["a"].deferred_live) == [first["changes"][-1]["id"]]
+    append(transcript, event("Review...now.", 3, truncated_fields=["thinking"]))
     second = app.poll({"viewId": "a", "cursor": first["cursor"]})
     assert not app.translations and second["changes"][0]["pendingFull"]
     transcript.with_name("transcript_full.jsonl").write_bytes(
-        event("Check the code today.") + event("Review the changes now.", 2))
+        event("Check the code today.") + event("Seed only this.", 2) + event("Review the changes now.", 3))
     page = app.poll({"viewId": "a", "cursor": second["cursor"]})
-    old, new = page["changes"]
+    old, seeded, new = page["changes"]
     assert old["state"] == "idle" and not old["truncated"]
-    assert new["state"] == "queued" and list(app.translations) == [new["id"]]
+    assert new["state"] == seeded["state"] == "queued"
+    assert list(app.translations) == [new["id"], seeded["id"]]
 
 
 def test_rewrite_rebases_except_for_observed_in_progress_events(app, transcript):
@@ -263,10 +395,10 @@ def test_rewrite_rebases_except_for_observed_in_progress_events(app, transcript)
 
 
 @pytest.mark.parametrize("change", ["hidden", "expired", "toggle", "beam", "model", "switch"])
-def test_no_replay_on_reactivation_or_decoder_change(app, transcript, change):
+def test_reactivation_or_decoder_change_seeds_only_latest_and_resumes_live(app, transcript, change):
     args = {"viewId": "a", "cid": "sample"}
     first = app.poll(args)
-    assert first["changes"][0]["state"] == "idle" and not app.translations
+    assert first["changes"][0]["state"] == "queued" and len(app.translations) == 1
     if change == "hidden":
         app.poll({"viewId": "a", "active": False})
     elif change == "expired":
@@ -275,19 +407,35 @@ def test_no_replay_on_reactivation_or_decoder_change(app, transcript, change):
         app.update_settings({"patch": {"autoTranslate": False}})
     elif change == "switch":
         app.poll({"viewId": "a", "cid": "another"})
-    append(transcript, event("During break.", 2))
+    append(transcript, event("During break.", 2), event("Newest during break.", 3))
     patches = {"toggle": {"autoTranslate": True}, "beam": {"beamMode": 4},
                "model": {"modelSelection": "pilot_lr2e5"}}
     if change in patches:
         app.update_settings({"patch": patches[change]})
-    app.poll(args)
-    assert not app.translations and app.manager.completed.empty()
-    append(transcript, event("After resuming.", 3))
+    resumed = app.poll(args)
+    assert [b["state"] for b in resumed["changes"]] == ["idle", "idle", "queued"]
+    assert list(app.translations) == [resumed["changes"][-1]["id"]]
+    app.tick()
+    assert app.cache.stats()["cacheRows"] == 1
+    append(transcript, event("After resuming.", 4))
     page = app.poll(args)
-    assert [b["state"] for b in page["changes"]] == ["idle", "idle", "queued"]
+    assert [b["state"] for b in page["changes"]] == ["idle", "idle", "done", "queued"]
+
+
+def test_switch_cancels_previous_seed_and_queues_only_new_conversation_latest(app, other_tab):
+    app.settings["autoTranslate"] = True
+    first = app.poll({"viewId": "a", "cid": "sample"})
+    assert first["changes"][0]["state"] == "queued"
+    other_tab()
+    second = app.poll({"viewId": "a", "cid": "other"})
+    assert [b["state"] for b in second["changes"]] == ["idle", "queued"]
+    assert list(app.translations) == [second["changes"][-1]["id"]]
+    app.tick()
+    assert app.cache.stats()["cacheRows"] == 1
 
 
 def test_inactive_poll_is_lightweight_and_rejects_unknown_hidden_or_wrong_view(app, transcript, monkeypatch):
+    app.settings["autoTranslate"] = False
     block, = app.poll({"viewId": "a"})["changes"]
     args = {"cid": "sample", "blocks": [ref(block)]}
     monkeypatch.setattr(app.tracker, "scan", lambda **kwargs: pytest.fail("scanned transcript"))
@@ -299,10 +447,9 @@ def test_inactive_poll_is_lightweight_and_rejects_unknown_hidden_or_wrong_view(a
 
 
 def test_last_watcher_cancels_all_origins_and_auto_off_keeps_explicit(app, transcript):
-    transcript.write_bytes(event("Manual.") + event("Browse.", 2))
-    manual, old = app.poll({"viewId": "a"})["changes"]
+    transcript.write_bytes(event("Manual.") + event("Browse.", 2) + event("Live.", 3))
+    manual, old, _ = app.poll({"viewId": "a"})["changes"]
     app.poll({"viewId": "b"})
-    append(transcript, event("Live.", 3))
     app.poll({"viewId": "a", "browse": [ref(old)]})
     app.translate({"viewId": "a", "cid": "sample", "blocks": [ref(manual)]})
     assert {t.origin for t in app.translations.values()} == {"explicit", "browse", "live"}
@@ -318,12 +465,12 @@ def test_last_watcher_cancels_all_origins_and_auto_off_keeps_explicit(app, trans
 
 @pytest.mark.parametrize("end", ["switch", "hidden", "tick", "poll"])
 def test_last_view_switch_hide_or_expiry_drops_all_work_before_completions(app, transcript, end):
-    transcript.write_bytes(event("Manual.") + event("Browsing.", 2))
-    first, second = app.poll({"viewId": "a"})["changes"]
-    append(transcript, event("New.", 3))
+    transcript.write_bytes(event("Manual.") + event("Browsing.", 2) + event("New.", 3))
+    first, second, newest = app.poll({"viewId": "a"})["changes"]
     app.poll({"viewId": "a", "browse": [ref(second)]})
     app.translate({"viewId": "a", "cid": "sample", "blocks": [ref(first)]})
     assert len(app.translations) == 3
+    original = app.translations[newest["id"]].tag
     if end == "switch":
         app.poll({"viewId": "a", "cid": "other"})
     elif end == "hidden":
@@ -332,12 +479,18 @@ def test_last_view_switch_hide_or_expiry_drops_all_work_before_completions(app, 
         app.views["a"].touched -= 11
         if end == "poll":
             app.poll({"viewId": "a"})
+            assert list(app.translations) == [newest["id"]]
+            assert app.translations[newest["id"]].tag != original
     app.tick()
-    assert not app.translations and app.cache.stats()["cacheRows"] == 0
+    if end == "poll":
+        assert app.translations[newest["id"]].state == "done" and app.cache.stats()["cacheRows"] == 1
+    else:
+        assert not app.translations and app.cache.stats()["cacheRows"] == 0
 
 
 def test_browse_is_a_union_of_active_snapshots_and_promotion_survives_scrolling(app, transcript):
-    block, = app.poll({"viewId": "a"})["changes"]
+    append(transcript, event("Thinking.", 2, status="IN_PROGRESS"))
+    block, _ = app.poll({"viewId": "a"})["changes"]
     for view in ("a", "b"):
         app.poll({"viewId": view, "browse": [ref(block)]})
     item = app.translations[block["id"]]
@@ -365,15 +518,15 @@ def test_browse_is_a_union_of_active_snapshots_and_promotion_survives_scrolling(
 def test_browse_schema_and_server_reject_unstable_stale_and_refined_blocks(app, transcript):
     transcript.write_bytes(event("Old.") + event("Failed.", 2, status="ERROR")
                            + event("Stopped.", 3, status="CANCELED") + event("Partial.", 4, truncated_fields=["thinking"])
-                           + event("Thinking.", 5, status="IN_PROGRESS") + event("Manual.", 6))
+                           + event("Manual.", 5) + event("Thinking.", 6, status="IN_PROGRESS"))
     rows = app.poll({"viewId": "a"})["changes"]
-    last = rows[-1]
-    app.save_refined({"cid": "sample", "block_id": last["id"], "rev": last["rev"], "zh": "改"})
+    manual = rows[4]
+    app.save_refined({"cid": "sample", "block_id": manual["id"], "rev": manual["rev"], "zh": "改"})
     args = {"viewId": "a", "active": True, "browse": [ref(b) for b in rows]}
     args["browse"][0]["rev"] = "wrong"
     app.call({"name": "cot_poll", "arguments": args})
     assert not app.translations
-    for bad in ({"active": 0}, {"browse": [ref(last)] * 7}, {"browse": [{"id": last["id"]}]}):
+    for bad in ({"active": 0}, {"browse": [ref(manual)] * 7}, {"browse": [{"id": manual["id"]}]}):
         with pytest.raises(ValueError):
             app.call({"name": "cot_poll", "arguments": {**args, **bad}})
     app.call({"name": "cot_poll", "arguments": {"viewId": "a", "browse": []}})
@@ -423,10 +576,10 @@ def test_explicit_cid_and_follow_false_cancel_pending_global_follow(app, other_t
 
 @pytest.mark.parametrize("status", ["ERROR", "CANCELED"])
 def test_only_manual_translation_for_unsuccessful_blocks_and_no_cache(app, transcript, status):
-    transcript.write_bytes(event("Review the changes.", status=status))
+    transcript.write_bytes(event("Older.") + event("Review the changes.", 2, status=status))
     first = app.poll({"viewId": "panel"})
-    block, = first["changes"]
-    assert block["state"] == "idle" and app.manager.completed.empty()
+    older, block = first["changes"]
+    assert older["state"] == block["state"] == "idle" and app.manager.completed.empty()
     args = {"viewId": "panel", "cid": "sample", "blocks": [{"id": block["id"], "rev": block["rev"]}]}
     result = app.call({"name": "cot_translate", "arguments": args})["structuredContent"]
     assert result["accepted"] == 1
@@ -485,7 +638,7 @@ def test_pagination_anchor_ignores_completion_from_another_page(app, transcript)
 
 @pytest.mark.parametrize("origin", ["explicit", "browse"])
 def test_before_is_read_only_and_off_page_requests_get_live_updates(app, transcript, origin):
-    transcript.write_bytes(event("First.") + event("Second.", 2) + event("Third.", 3))
+    transcript.write_bytes(event("First.") + event("Second.", 2) + event("Third.", 3, status="IN_PROGRESS"))
     args = {"viewId": "a", "limit": 1}
     first = app.poll(args)
     old = app.poll(dict(args, cursor=first["cursor"], before=first["before"]))
@@ -514,7 +667,7 @@ def test_before_is_read_only_and_off_page_requests_get_live_updates(app, transcr
 def test_hydration_is_batched_read_only_full_and_memoized_across_unchanged_polls(app, transcript, monkeypatch):
     from cot_translator import mcp_server
 
-    transcript.write_bytes(event("Check CPU.") + event("Check GPU.", 2) + event("Check CPU.\nNext.", 3))
+    transcript.write_bytes(event("Check CPU.\nNext.") + event("Check GPU.", 2) + event("Check CPU.", 3))
     key = cache_key("Check [T0].", app.fp, 2)
     app.cache.put(key, {"masked_zh": "检查 [T0]。", "beam_used": 4})
     calls = []
@@ -534,7 +687,7 @@ def test_hydration_is_batched_read_only_full_and_memoized_across_unchanged_polls
     monkeypatch.setattr(app.manager, "submit", lambda *a, **kw: pytest.fail("worker woke up"))
     app.cache.db.execute("PRAGMA query_only=ON")
     page = app.poll({"viewId": "a"})
-    cpu, gpu, partial = page["changes"]
+    partial, gpu, cpu = page["changes"]
     assert (cpu["zh"], gpu["zh"], cpu["beamUsed"]) == ("检查 CPU。", "检查 GPU。", 4)
     assert partial["zh"] is None and not app.translations
     for _ in range(3):
@@ -603,6 +756,7 @@ def test_tick_retries_explicit_fifo_live_newest_then_browse_fifo(app, transcript
 
 
 def test_live_retry_after_admission_limit_keeps_its_original_order(app, transcript, monkeypatch):
+    transcript.write_bytes(event("Thinking.", status="IN_PROGRESS"))
     app.poll({"viewId": "a"})
     append(transcript, *(event(f"Check step {step}.", step) for step in range(2, 59)))
     submitted = []
@@ -625,6 +779,7 @@ def test_live_retry_after_admission_limit_keeps_its_original_order(app, transcri
 
 @pytest.mark.parametrize("outcome", ["cancel", "error", "fallback", "newer"])
 def test_forced_replacement_preserves_prior_or_newer_refinement(app, transcript, outcome):
+    app.settings["autoTranslate"] = False
     block, = app.poll({"viewId": "a"})["changes"]
     args = {"cid": "sample", "block_id": block["id"], "rev": block["rev"], "zh": "用户校正"}
     app.save_refined(args)
@@ -884,11 +1039,11 @@ def test_auto_translate_nonblocking_poll_ping_and_eof_kills_worker(work_dir, tra
     try:
         with Client(work_dir) as client:
             page = client.poll()
-            assert page["changes"][0]["state"] == "idle"
+            assert page["changes"][0]["state"] == "queued"
             with transcript.open("ab") as stream:
                 stream.write(event("I need to check the code and the behavior of the application, " * 100, 2))
             page = client.poll(page["cursor"])
-            assert page["changes"][0]["state"] == "queued"
+            assert [(b["step"], b["state"]) for b in page["changes"] if b["step"] == 2] == [(2, "queued")]
             started = time.monotonic()
             while page["worker"]["state"] != "busy":
                 assert time.monotonic() - started < 10

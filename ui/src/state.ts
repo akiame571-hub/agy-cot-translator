@@ -17,6 +17,7 @@ export interface ActiveConversation {
 
 export class PanelBinding {
   boundCid: string | null = null;
+  explicitBound = false;
   followActive = false;
   dismissedSuggestionCid: string | null = null;
   suggestion: ActiveConversation | null = null;
@@ -24,6 +25,7 @@ export class PanelBinding {
   bind(cid: string | null | undefined, explicit = true): boolean {
     if (!cid || (!explicit && this.boundCid !== null)) return false;
     this.boundCid = cid;
+    this.explicitBound = explicit;
     this.setFollow(false);
     return true;
   }
@@ -38,12 +40,18 @@ export class PanelBinding {
     return this.boundCid ? { cid: this.boundCid, follow: false } : { follow: false };
   }
 
-  acceptPoll(cid: string | null, suggestedActive: ActiveConversation | null) {
+  acceptPoll(cid: string | null, suggestedActive: ActiveConversation | null, hostCid?: string | null): boolean {
+    if (hostCid && !this.explicitBound && !this.followActive && hostCid !== this.boundCid) {
+      this.bind(hostCid, true);
+      // Discard a response for the provisional conversation and poll its owner.
+      if (cid !== hostCid) return true;
+    }
     // A panel opened before logs exist locks on its first result. While
     // following, keep the displayed ID ready for when the switch turns off.
     if (this.followActive || this.boundCid === null) this.boundCid = cid;
     this.suggestion = !this.followActive && suggestedActive && suggestedActive.cid !== cid
       && suggestedActive.cid !== this.dismissedSuggestionCid ? suggestedActive : null;
+    return false;
   }
 
   dismissSuggestion() {
@@ -180,7 +188,7 @@ export class BrowseController {
 
   update(visible: Block[]) {
     if (!this.armed) return;
-    const eligible = new Map(visible.filter(canAutoBrowse).map(b => [b.id, b.rev]));
+    const eligible = new Map(visible.filter(canAutoBrowse).reverse().map(b => [b.id, b.rev]));
     const previousSize = this.activeDemand.size;
     for (const [id, rev] of this.activeDemand) {
       if (eligible.get(id) !== rev) this.activeDemand.delete(id);

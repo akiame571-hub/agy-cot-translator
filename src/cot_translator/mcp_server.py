@@ -99,6 +99,23 @@ def _encode(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 
+def _meta_conversation_id(params: dict) -> str | None:
+    meta = params.get("_meta")
+    if not isinstance(meta, dict):
+        return None
+    nested = meta.get("com.google.antigravity")
+    if not isinstance(nested, dict):
+        nested = {}
+    for value in (meta.get("com.google.antigravity/conversationId"),
+                  meta.get("conversationId"), meta.get("sessionId"),
+                  nested.get("conversationId"), nested.get("sessionId")):
+        if isinstance(value, str):
+            cid = value.strip()
+            if 0 < len(cid) <= 256:
+                return cid
+    return None
+
+
 def _fence_count(text):
     count = 0
     opening = None
@@ -142,6 +159,7 @@ class View:
     baseline_generation: int = -1
     baseline_offset: int | None = None
     live_offset: int = 0
+    seed_latest: bool = False
     in_progress_watch: set[tuple[int, str]] = field(default_factory=set)
     deferred_live: dict[str, int] = field(default_factory=dict)
     auto_armed: bool = False
@@ -172,6 +190,8 @@ class View:
         self.auto_armed = auto
         self.deferred_live.clear()
         if not keep_progress:
+            # A transcript rewrite keeps the current activation's seed state.
+            self.seed_latest = bool(auto)
             self.in_progress_watch.clear()
         if reader and auto:
             self.observe_progress(reader.blocks.values())
@@ -190,6 +210,12 @@ class View:
             if block.source_end_offset <= self.live_offset:
                 break
             ids.add(block.id)
+        if self.seed_latest:
+            self.seed_latest = False
+            latest = next(reversed(reader.blocks.values()), None)
+            if latest and latest.status == "DONE":
+                # Share the live ordering, deduplication and full-text wait below.
+                ids.add(latest.id)
         self.live_offset = max(self.live_offset, reader.tail.committed_offset)
         ready = []
         blocks = (reader.blocks[i] for i in ids if i in reader.blocks)
@@ -208,9 +234,10 @@ class View:
                                   if i in reader.blocks and reader.blocks[i].status == "IN_PROGRESS"}
         return sorted(ready, key=lambda pair: pair[0], reverse=True)
 
-    def resolve_cid(self, tracker: ConversationTracker, cid: str | None, follow: bool) -> str | None:
+    def resolve_cid(self, tracker: ConversationTracker, cid: str | None, follow: bool,
+                    host_cid: str | None = None) -> str | None:
         if cid or self.pinned_cid is None:
-            self.pinned_cid = cid or tracker.latest_top()
+            self.pinned_cid = cid or host_cid or tracker.latest_top()
         elif follow:
             target = tracker.latest_top()
             if target and target != self.pinned_cid:
@@ -497,14 +524,15 @@ class App:
                 "models": [m.public() for m in self.models[:100]],
                 "activeModel": self.selection.public(), "modelGeneration": self.manager.model_generation}
 
-    def open(self, args):
-        requested = args.get("conversation_id")
+    def open(self, args, meta_cid=None):
+        requested = args.get("conversation_id") or meta_cid
         cid = requested or self.tracker.latest_top()
         settings = dict(self.settings)
         if "mode" in args:
             settings["displayMode"] = args["mode"]
         worker = self.manager.status()
         return {"serverVersion": VERSION, "cid": cid, "suggestedCid": cid, "bound": bool(requested),
+                "hostCid": meta_cid,
                 "settings": {k: v for k, v in settings.items() if k != "modelSelection"},
                 "activeModel": self.selection.public(),
                 "worker": {"state": worker["state"], "rssMiB": worker["rssMiB"]}}
@@ -673,7 +701,7 @@ class App:
                     self._start(block, beam, view_id=view_id, origin="browse")
         return watch, version, refined, hydrated
 
-    def poll(self, args):
+    def poll(self, args, meta_cid=None):
         now = time.monotonic()
         view = self.views.setdefault(args["viewId"], View())
         was_active = view.is_active(now)
@@ -683,9 +711,9 @@ class App:
             self._prune_inactive_work(now)
         view.touched = now
         if not args.get("active", True):
-            return {"active": False, "cid": view.cid, "changes": []}
+            return {"active": False, "cid": view.cid, "hostCid": meta_cid, "changes": []}
         follow = args.get("follow", self.settings["autoFollow"])
-        cid = view.resolve_cid(self.tracker, args.get("cid"), follow)
+        cid = view.resolve_cid(self.tracker, args.get("cid"), follow, host_cid=meta_cid)
         switched = cid != view.cid
         view.cid, view.active = cid, True
         if switched:
@@ -723,7 +751,7 @@ class App:
         next_poll_ms = 300 if worker["state"] in ("starting", "busy") else 900
         if catching_up or (reader and reader.has_pending_full):
             next_poll_ms = 200
-        data = {**self._public(), "cid": cid, "reset": reset, "hasOlder": bool(start),
+        data = {**self._public(), "cid": cid, "hostCid": meta_cid, "reset": reset, "hasOlder": bool(start),
                 "suggestedActive": self.tracker.active_other(cid),
                 "catchingUp": catching_up, "hasMore": bool(start or catching_up),
                 "worker": worker, "server": {"rssMiB": get_process_memory().rss_mib, **self.cache.stats()},
@@ -835,11 +863,16 @@ class App:
             raise ValueError("Unknown tool")
         args = params.get("arguments", {})
         _validate(args, tool["inputSchema"])
-        handlers = {"open_cot_translator": self.open, "cot_conversations": self.conversations,
-                    "cot_poll": self.poll, "cot_translate": self.translate,
-                    "cot_save_refined": self.save_refined,
-                    "cot_settings": self.update_settings, "cot_unload": self.unload}
-        payload = handlers[name](args)
+        meta_cid = _meta_conversation_id(params)
+        if name == "open_cot_translator":
+            payload = self.open(args, meta_cid=meta_cid)
+        elif name == "cot_poll":
+            payload = self.poll(args, meta_cid=meta_cid)
+        else:
+            handlers = {"cot_conversations": self.conversations, "cot_translate": self.translate,
+                        "cot_save_refined": self.save_refined,
+                        "cot_settings": self.update_settings, "cot_unload": self.unload}
+            payload = handlers[name](args)
         text = "已打开离线思维链翻译面板。" if name == "open_cot_translator" else "OK"
         return {"content": [{"type": "text", "text": text}], "structuredContent": payload}
 

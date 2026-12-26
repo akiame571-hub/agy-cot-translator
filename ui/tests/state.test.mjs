@@ -32,6 +32,35 @@ test("a fresh panel locks the opener suggestion or first nonempty poll", () => {
   assert.equal(waiting.bind("a", false), false);
 });
 
+test("late host metadata replaces a provisional open or first poll and discards stale suggestions", () => {
+  for (const source of ["open", "poll"]) {
+    const panel = new PanelBinding();
+    if (source === "open") panel.bind("stale", false);
+    else panel.acceptPoll("stale", null);
+    assert.equal(panel.explicitBound, false);
+    assert.equal(panel.acceptPoll("stale", running("other"), "owner"), true);
+    assert.equal(panel.explicitBound, true);
+    assert.equal(panel.suggestion, null);
+    assert.deepEqual(panel.pollArgs(), { cid: "owner", follow: false });
+    assert.equal(panel.bind("stale", false), false);
+    assert.equal(panel.acceptPoll("owner", null, "owner"), false);
+  }
+});
+
+test("a host-matched first poll needs no retry and manual selections take precedence", () => {
+  const panel = new PanelBinding();
+  assert.equal(panel.acceptPoll("owner", null, "owner"), false);
+  assert.equal(panel.explicitBound, true);
+  panel.bind("picked", true);
+  assert.equal(panel.acceptPoll("picked", null, "owner"), false);
+  assert.deepEqual(panel.pollArgs(), { cid: "picked", follow: false });
+  const following = new PanelBinding();
+  following.setFollow(true);
+  assert.equal(following.acceptPoll("active", null, "owner"), false);
+  assert.equal(following.explicitBound, false);
+  assert.deepEqual(following.pollArgs(), { follow: true });
+});
+
 test("following is local, locks the last displayed ID when disabled, and stops on manual selection", () => {
   const a = new PanelBinding();
   const b = new PanelBinding();
@@ -173,7 +202,7 @@ test("only an armed viewport debounces new revisions and immediately drops old d
   assert.deepEqual(snapshots.at(-1), []);
 });
 
-test("six retained requests take precedence over newly visible cards and clear disarms timers", t => {
+test("browse fills six slots newest first, retains visible requests and clears timers", t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const snapshots = [];
   const browse = new BrowseController(() => snapshots.push(browse.snapshot()));
@@ -182,14 +211,14 @@ test("six retained requests take precedence over newly visible cards and clear d
   browse.update(rows);
   t.mock.timers.tick(300);
   const ids = () => browse.snapshot().map(b => b.id);
-  assert.deepEqual(ids(), ["0", "1", "2", "3", "4", "5"]);
+  assert.deepEqual(ids(), ["8", "7", "6", "5", "4", "3"]);
   browse.update(rows.slice().reverse());
   t.mock.timers.tick(500);
-  assert.deepEqual(ids(), ["0", "1", "2", "3", "4", "5"]);
-  browse.update(rows.slice(1));
-  assert.deepEqual(ids(), ["1", "2", "3", "4", "5"]);
+  assert.deepEqual(ids(), ["8", "7", "6", "5", "4", "3"]);
+  browse.update(rows.slice(0, -1));
+  assert.deepEqual(ids(), ["7", "6", "5", "4", "3"]);
   t.mock.timers.tick(300);
-  assert.deepEqual(ids(), ["1", "2", "3", "4", "5", "6"]);
+  assert.deepEqual(ids(), ["7", "6", "5", "4", "3", "2"]);
   browse.update(rows.slice(5));
   browse.clear();
   const count = snapshots.length;

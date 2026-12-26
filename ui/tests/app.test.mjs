@@ -15,13 +15,16 @@ function panelDom(t) {
         if (!selectors.has(selector)) selectors.set(selector, element());
         return selectors.get(selector);
       },
-      setAttribute() {}, replaceChildren() {}, append() {}, add() {},
+      setAttribute() {}, hidePopover() {}, add() {},
+      replaceChildren(...nodes) { this.children = nodes; },
+      append(...nodes) { this.children.push(...nodes); },
+      get childElementCount() { return this.children.length; },
       insertBefore(node, next) { this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, node); },
       replaceWith(node) { cards.children[cards.children.indexOf(this)] = node; },
       remove() { cards.children.splice(cards.children.indexOf(this), 1); },
       getBoundingClientRect() {
         const top = this === stream ? 0 : cards.children.indexOf(this) * 100 - stream.scrollTop;
-        return { top, bottom: top + 100 };
+        return { top, bottom: top + 100, height: 100 };
       },
     };
   }
@@ -44,39 +47,115 @@ function panelDom(t) {
   return { get, stream, cards };
 }
 
-test("panel guards layout, navigation and teardown while publishing active viewport snapshots", async t => {
+const reply = structuredContent => ({ structuredContent, content: [] });
+const block = step => ({
+  op: "upsert", id: String(step), step, rev: "r", en: "Source", zh: null, status: "DONE", state: "idle",
+});
+const pollReply = (args, fields = {}) => reply({
+  cid: args.cid ?? "a", reset: !args.cursor, cursor: "cursor", hasOlder: true, before: "1",
+  changes: args.cursor ? [] : [1, 2, 3, 4].map(block), settingsRevision: 1, modelGeneration: 1,
+  models: [], activeModel: { status: "ok" }, worker: { state: "stopped" }, server: {}, nextPollMs: 900,
+  settings: { revision: 1, autoTranslate: true, beamMode: 2, displayMode: "bilingual", modelSelection: "auto" },
+  ...fields,
+});
+
+async function mountPanel(t, callServerTool) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const { get, stream, cards } = panelDom(t);
+  const dom = panelDom(t);
+  let host;
+  t.mock.method(App.prototype, "connect", async function () { host = this; });
+  t.mock.method(App.prototype, "getHostCapabilities", () => ({ serverTools: {} }));
+  t.mock.method(App.prototype, "callServerTool", callServerTool);
+  async function advance(ms) {
+    t.mock.timers.tick(ms);
+    await flush();
+  }
+  // Each test needs a fresh instance of the panel entry point.
+  await import(`../src/app.ts?test=${encodeURIComponent(t.name)}`);
+  return { ...dom, host, advance };
+}
+
+test("late host metadata drops the stale page, re-polls immediately and respects a dropdown pick", async t => {
+  const polls = [];
+  let hostCid = null;
+  const { get, host, cards, advance } = await mountPanel(t, async ({ name, arguments: args }) => {
+    if (name === "cot_conversations") return reply({ conversations: [{ cid: "picked", title: "Picked" }] });
+    assert.equal(name, "cot_poll");
+    polls.push(args);
+    return pollReply(args, { hostCid });
+  });
+  const stale = pollReply({ cid: "stale" }, { bound: false });
+  host.ontoolresult(stale);
+  await advance(0);
+  assert.equal(polls[0].cid, "stale");
+  assert.equal(cards.children.length, 4);
+  hostCid = "owner";
+  await advance(900);
+  assert.equal(cards.children.length, 0);
+  await advance(0);
+  assert.deepEqual(polls.at(-1), { viewId: polls[0].viewId, cid: "owner", follow: false, active: true });
+  assert.equal(get("conversationTitle").textContent, "owner");
+  assert.equal(cards.children.length, 4);
+
+  get("refresh").onclick();
+  await flush();
+  get("choices").children[0].onclick();
+  await advance(0);
+  assert.equal(polls.at(-1).cid, "picked");
+  host.ontoolresult(stale);
+  host.ontoolresult(pollReply({ cid: "owner" }, { bound: true, hostCid }));
+  await advance(900);
+  assert.equal(polls.at(-1).cid, "picked");
+  assert.equal(get("conversationTitle").textContent, "Picked");
+  await host.onteardown();
+});
+
+test("batch skips peeking cards and accepts 24px or a quarter of a short card", async t => {
+  const batches = [];
+  const { get, cards, host, advance } = await mountPanel(t, async ({ name, arguments: args }) => {
+    if (name === "cot_conversations") return reply({ conversations: [] });
+    if (name === "cot_translate") {
+      batches.push(args.blocks.map(block => block.id));
+      return reply({ results: [] });
+    }
+    return pollReply(args);
+  });
+  await advance(0);
+  const setRect = (index, top, bottom, height = bottom - top) => {
+    cards.children[index].getBoundingClientRect = () => ({ top, bottom, height });
+  };
+  setRect(0, -77, 23);
+  setRect(1, 23, 47);
+  setRect(2, 47, 99);
+  setRect(3, 99, 199);
+  get("batch").onclick();
+  await advance(0);
+  assert.deepEqual(batches[0], ["2", "3"]);
+  await advance(0);
+  setRect(0, -76, 24);
+  setRect(1, 24, 50, 0);
+  setRect(2, 50, 90);
+  setRect(3, 90, 130);
+  get("batch").onclick();
+  await advance(0);
+  assert.deepEqual(batches[1], ["1", "2", "3", "4"]);
+  await host.onteardown();
+});
+
+test("panel guards layout, navigation and teardown while publishing active viewport snapshots", async t => {
   const polls = [];
   const manual = Promise.withResolvers();
   const delayed = Promise.withResolvers();
   let hold = false;
-  let host;
-  const reply = structuredContent => ({ structuredContent, content: [] });
-  const block = step => ({
-    op: "upsert", id: String(step), step, rev: "r", en: "Source", zh: null, status: "DONE", state: "idle",
-  });
-  t.mock.method(App.prototype, "connect", async function () { host = this; });
-  t.mock.method(App.prototype, "getHostCapabilities", () => ({ serverTools: {} }));
-  t.mock.method(App.prototype, "callServerTool", async ({ name, arguments: args }) => {
+  const { get, stream, cards, host, advance } = await mountPanel(t, async ({ name, arguments: args }) => {
     if (name === "cot_conversations") return reply({ conversations: [] });
     if (name === "cot_translate") return manual.promise;
     assert.equal(name, "cot_poll");
     polls.push(args);
     if (!args.active) return reply({ active: false });
     if (hold) return delayed.promise;
-    return reply({
-      cid: args.cid ?? "a", reset: !args.cursor, cursor: "cursor", hasOlder: true, before: "1",
-      changes: args.cursor ? [] : [1, 2, 3, 4].map(block), settingsRevision: 1, modelGeneration: 1,
-      models: [], activeModel: { status: "ok" }, worker: { state: "stopped" }, server: {}, nextPollMs: 900,
-      settings: { autoTranslate: true, beamMode: 2, displayMode: "bilingual", modelSelection: "auto" },
-    });
+    return pollReply(args);
   });
-  async function advance(ms) {
-    t.mock.timers.tick(ms);
-    await flush();
-  }
-  await import("../src/app.ts");
   await advance(0);
   assert.equal(polls[0].active, true);
   assert.equal(cards.children.length, 4);
@@ -88,7 +167,7 @@ test("panel guards layout, navigation and teardown while publishing active viewp
   assert.ok(polls.every(p => !p.browse));
   get("latest").onclick();
   stream.wheel({ deltaY: -1 });
-  stream.scrollTop = 100;
+  stream.scrollTop = 99; // Only one pixel of the preceding card is visible.
   stream.onscroll();
   await advance(299);
   assert.equal(polls.length, 2);
