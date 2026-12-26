@@ -14,7 +14,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
-from .corpus import HOLDOUT_PREFIXES
 from .runtime_text import DECODING_POLICY_VERSION, PREPROCESS_VERSION
 
 
@@ -60,6 +59,10 @@ class SegmentCache:
                     PRIMARY KEY (src_sha256, model_fp, preprocess_ver, policy_ver, beam_mode)
                 );
                 CREATE INDEX IF NOT EXISTS last_used ON segment_cache(last_used_at);
+                CREATE TABLE IF NOT EXISTS active_decoder (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    model_fp TEXT, beam_mode INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS refined_blocks (
                     cid TEXT NOT NULL, block_id TEXT NOT NULL, rev TEXT NOT NULL,
                     zh TEXT NOT NULL, source_tag TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -80,6 +83,19 @@ class SegmentCache:
     def data_version(self) -> int:
         with self.lock:
             return self.db.execute("PRAGMA data_version").fetchone()[0]
+
+    def publish_decoder(self, model_fp: str | None, beam_mode: int):
+        """Let the save-only process look up exact cache keys without scanning models."""
+        with self.lock, self.db:
+            self.db.execute("""
+                INSERT INTO active_decoder VALUES (1, ?, ?)
+                ON CONFLICT DO UPDATE SET model_fp=excluded.model_fp, beam_mode=excluded.beam_mode
+                WHERE model_fp IS NOT excluded.model_fp OR beam_mode != excluded.beam_mode
+            """, (model_fp, beam_mode))
+
+    def active_decoder(self):
+        with self.lock:
+            return self.db.execute("SELECT model_fp, beam_mode FROM active_decoder").fetchone()
 
     def peek_many(self, keys: Iterable[CacheKey]) -> dict[CacheKey, dict]:
         """Read without taking a writer lock or counting display as cache use."""
@@ -154,6 +170,8 @@ class SegmentCache:
 
     def save_refined(self, cid: str, block_id: str, rev: str, src_en: str, nmt_zh: str | None,
                      refined_zh: str, domain: str, *, source_tag="ai-refine", save_for_finetune=True) -> dict:
+        from .corpus import HOLDOUT_PREFIXES
+
         if source_tag not in ("ai-refine", "manual-edit") or not refined_zh.strip():
             raise ValueError("Invalid refinement source or empty translation")
         # A hash cannot be checked against a conversation prefix after the
@@ -162,13 +180,22 @@ class SegmentCache:
         cid_hash = hashlib.sha256(cid.encode()).hexdigest()
         with self.lock, self.db:
             now = time.time_ns()
-            now, = self.db.execute("""
+            updated = self.db.execute("""
                 INSERT INTO refined_blocks VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(cid, block_id, rev) DO UPDATE SET
                     zh=excluded.zh, source_tag=excluded.source_tag,
                     created_at=max(created_at+1, excluded.created_at)
+                WHERE excluded.source_tag != 'ai-refine' OR refined_blocks.source_tag != 'manual-edit'
                 RETURNING created_at
             """, (cid, block_id, rev, refined_zh, source_tag, now)).fetchone()
+            if updated is None:
+                # Still in the same write transaction. Preserve feedback as well as the override.
+                zh, created = self.db.execute(
+                    "SELECT zh, created_at FROM refined_blocks WHERE cid=? AND block_id=? AND rev=?",
+                    (cid, block_id, rev),
+                ).fetchone()
+                return {"zh": zh, "sourceTag": "manual-edit", "createdAt": created, "preserved": True}
+            now, = updated
             if eligible:
                 self.db.execute("""
                     INSERT INTO feedback_pairs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

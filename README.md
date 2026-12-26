@@ -1,6 +1,6 @@
 # Antigravity 离线思维链汉化插件 (`agy-cot-translator`)
 
-为 Google Antigravity 桌面端打造的 **纯离线、零 API 费用、0 显存占用、极低内存** 的思维链（`thinking`）中文实时翻译右侧边栏插件（官方合规 MCP App，不开启 `--remote-debugging-port`，不篡改宿主 DOM）。
+为 Google Antigravity 桌面端打造的 **纯离线、零 API 费用、0 显存占用、极低内存** 的思维链（`thinking`）中文实时翻译右侧边栏插件（官方合规 **原生 Sidecar UI 面板 + 轻量级 MCP 精翻工具** 混合架构，不开启 `--remote-debugging-port`，不篡改宿主 DOM）。
 
 同时提供完整可复现的 **隐私脱敏 → 垂域蒸馏 → 全量微调 → CT2 INT8 导出 → 本地纯 CPU 验收 → 精翻/校正语料双轨增量微调** 管线，支持直接下载 Release 中的 `v1_full` 满血版预训练权重开箱使用，或基于自己的历史思维链与日常校正语料持续迭代热替换。
 
@@ -9,13 +9,13 @@
 ## 核心特性
 
 - **0 显存 / 极低常驻内存**：
-  - 薄纯 Python 标准库 MCP Server（零第三方服务端依赖），常驻工作集仅 **~10–32 MiB**；
-  - 独立 CPU 翻译子进程（CTranslate2 INT8 + SentencePiece）**仅在缓存未命中时懒加载**，实测 Windows 峰值工作集 **~163–165 MiB**，**0 MB GPU 显存**；
-  - 支持 **Windows Job Object (`KILL_ON_JOB_CLOSE`)** 防僵尸进程、空闲 **75 秒自动退出归零** 与侧边栏**一键卸载 Worker**。
-- **单对话独占 + 历史零排队**：
-  - 每个侧边栏默认锁定各自绑定的对话，不再被后台其他活跃对话抢断（支持非侵入式顶部提示条一键切换或忽略）；
-  - **打开哪个对话只翻译哪个，别的不管**：切换对话、隐藏或关闭面板时立即暂停轮询并取消无人观看对话的排队任务；
-  - **历史包袱零排队**：打开/切换包含大量历史思考的对话时，已缓存译文通过只读 SQLite 水合直接显示、未译历史不自动排队也不唤醒 Worker；仅实时新思考立刻按**最新优先**翻译，主动向上翻阅历史时再按视口（防抖 300 ms，单次最多 6 条）懒翻。
+  - 纯 Python 标准库原生 Sidecar 回环服务（零第三方 Web 框架），独占唯一懒加载 CPU 翻译子进程（CTranslate2 INT8 + SentencePiece，Windows 峰值工作集 **~163–165 MiB**，**0 MB GPU 显存**）；
+  - 配套 `--mcp-tools-only` 轻量 MCP 仅暴露 `cot_save_refined` 供后台 AI 精翻回写共享 SQLite WAL，零重复 `+` 入口、零重复 Worker；
+  - 支持 **Windows Job Object (`KILL_ON_JOB_CLOSE`)** 防僵尸进程、空闲 **75 秒自动退出归零**、隐藏/`0×0` 预热帧零轮询与侧边栏**一键卸载 Worker**。
+- **单对话精确绑定 + 历史零排队**：
+  - 通过 Antigravity 原生 `SIDECAR_UI_ENTRYPOINT_AUX_PANE` 协议在打开侧边栏时**精确注入当前宿主 `conversationId`**，即使多对话并发运行也绝不串台、不被后台对话抢断（支持真实对话标题与非侵入式顶部活跃切换条）；
+  - **打开哪个对话只翻译哪个，别的不管**：切换对话、隐藏、`0×0` 折叠或关闭面板时立即暂停轮询并取消无人观看对话的排队任务；
+  - **历史包袱零排队**：打开/切换包含大量历史思考的对话时，已缓存译文通过只读 SQLite 水合直接显示，仅第一时间译出眼前**最新 1 条**思考块（历史旧块 0 排队）；实时新思考按**最新优先**翻译，主动向上翻阅历史时再按视口（有效重叠 ≥24 px、防抖 300 ms、单次最多 6 条）懒翻。
 - **0 损坏代码 / 公式 / 路径**：
   - 采用 `[T0]`, `[T1]` 先保护再分句 → 掩码联合微调 → `beam=2` 优先解码 → 占位符多重集校验（失败自动单句升 `beam=4` 重试或回退原文）→ 单遍还原；
   - 运行时结构保护覆盖代码块（含未闭合流式围栏）、LaTeX 公式（`$...$` / `$$...$$` / `\(...\)` / `\[...\]`）、CLI 标志、路径与驼峰/下划线标识符。
@@ -145,10 +145,10 @@ cot-finetune --data distilled --output models/v1_full --lr 3e-5 --epochs 5 --bat
 ## 测试
 
 ```powershell
-# Python 后端、预处理、脱敏、队列隔离、Worker、增量微调与打包单测（253 项）
+# Python 后端、预处理、脱敏、Sidecar、队列隔离、Worker、增量微调与打包单测（288 项）
 .\.venv\Scripts\python.exe -m pytest -q
 
-# 前端 XSS 渲染、绑定隔离、防抖回翻与生命周期单测（31 项）
+# 前端 XSS 渲染、双传输适配、绑定隔离、防抖回翻与生命周期单测（41 项）
 cd ui && npm test
 ```
 
@@ -157,15 +157,17 @@ cd ui && npm test
 ## 架构概览
 
 ```text
-Antigravity Host (MCP stdio / iframe)
-  ├── dist/panel.html              # 单文件 MCP App UI（@modelcontextprotocol/ext-apps，301 KB 零外链）
-  └── cot_translator.mcp_server    # ~10–32 MiB 纯 Python stdlib MCP Server
-        ├── transcript.py          # Windows 共享只读增量尾追 + 截断回查 + 离线子 Agent / 精翻任务过滤
-        ├── cache.py               # SQLite WAL 掩码句级缓存（只读水合 peek_many）+ 精翻反馈库 + 原子配置
-        ├── model_registry.py      # SHA-256 指纹热替换模型注册表（auto 优先 v1_full）
-        ├── runtime_text.py        # 保护层包装 + <=128 SentencePiece token 安全切分
-        └── worker_manager.py      # 三级优先级调度（显式 > 最新实时 > 回翻）+ Windows Job Object + 75s 空闲回收
-              └── worker.py        # 独立懒加载 CPU INT8 子进程（<=165 MiB，0 VRAM）
+Antigravity Host (Sidecar AUX_PANE + MCP stdio)
+  ├── dist/panel.html              # 单文件双模 UI（原生 Sidecar / MCP App 自动适配，304 KB 零外链）
+  ├── cot_translator.sidecar_server # 纯 Python stdlib 回环 Sidecar（精确绑定 conversationId，唯一 Worker 宿主）
+  │     ├── transcript.py          # Windows 共享只读增量尾追 + 截断回查 + ConversationService 标题/精翻调度
+  │     ├── cache.py               # SQLite WAL 掩码句级缓存（只读水合 peek_many）+ 精翻反馈库 + 原子配置
+  │     ├── model_registry.py      # SHA-256 指纹热替换模型注册表（auto 优先 v1_full）
+  │     ├── runtime_text.py        # 保护层包装 + <=128 SentencePiece token 安全切分
+  │     └── worker_manager.py      # 三级优先级调度（显式 > 最新实时 > 回翻）+ Job Object + 凭据剥离 + 75s 回收
+  │           └── worker.py        # 独立懒加载 CPU INT8 子进程（<=165 MiB，0 VRAM）
+  └── cot_translator.mcp_server --mcp-tools-only
+        └── cot_save_refined       # 轻量 MCP 仅处理后台「✨ AI 精翻」回写共享 SQLite WAL（零 Worker）
 ```
 
 ---

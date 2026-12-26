@@ -7,6 +7,17 @@ import {
 
 const running = cid => ({ cid, title: "Conversation " + cid, runState: "RUN_STATE_RUNNING" });
 
+test("an explicitly bound view rejects foreign and missing response IDs before updating suggestions", () => {
+  const panel = new PanelBinding();
+  panel.bind("A");
+  panel.acceptPoll("A", running("B"));
+  for (const cid of ["B", "C", "D", "E", null]) {
+    assert.equal(panel.acceptPoll(cid, running("wrong"), cid), true);
+    assert.deepEqual(panel.suggestion, running("B"));
+    assert.deepEqual(panel.pollArgs(), { cid: "A", follow: false });
+  }
+});
+
 test("an explicit panel binding survives repeated polls, retries and unbound opens", () => {
   const panel = new PanelBinding();
   panel.bind("a");

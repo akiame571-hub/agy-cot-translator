@@ -1,9 +1,7 @@
-import {
-  App, applyDocumentTheme, applyHostStyleVariables, type McpUiHostContext,
-} from "@modelcontextprotocol/ext-apps";
+import { createHost, panelHidden } from "./host.ts";
 import { makeCard } from "./cards.ts";
 import {
-  applyChanges, BrowseController, emptyTimeline, mergePage, ordered, pageCandidates, PanelBinding, refinementMessage,
+  applyChanges, BrowseController, emptyTimeline, mergePage, ordered, pageCandidates, PanelBinding,
   type ActiveConversation, type Block, type Mode, type Page, type Settings,
 } from "./state.ts";
 import { callLimit, PollLoop, saveRevision } from "./transport.ts";
@@ -73,8 +71,8 @@ interface Results {
   cot_unload: { worker: WorkerInfo };
 }
 
-const app = new App({ name: "cot-translator", version: "0.1.0" }, {}, { autoResize: false });
 const viewId = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
+const host = createHost(viewId, { input: toolInput, opened, notice, teardown });
 const limited = callLimit(3);
 const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const button = (id: string) => byId<HTMLButtonElement>(id);
@@ -94,6 +92,7 @@ let settings: Settings = {
 let revision = 0;
 let launchMode: Mode | undefined;
 const binding = new PanelBinding();
+const needsSelection = () => host.sidecar && !binding.boundCid;
 let navigation = 0;
 let historyRequested = false;
 let noticeTimer: number;
@@ -118,16 +117,11 @@ function onError(error: unknown) {
 function call<K extends keyof Results>(name: K, args: Record<string, unknown>): Promise<Results[K]> {
   const route = navigation;
   return limited(async () => {
-    if (!connected || !app.getHostCapabilities()?.serverTools) throw new Error("宿主未启用服务工具");
-    if ((name === "cot_poll" || name === "cot_translate") && (route !== navigation || document.hidden)) {
+    if (!connected) throw new Error("宿主未启用服务工具");
+    if ((name === "cot_poll" || name === "cot_translate") && (route !== navigation || panelHidden())) {
       throw new Error("面板已切换");
     }
-    const result = await app.callServerTool({ name, arguments: args });
-    if (result.isError || !result.structuredContent) {
-      const text = result.content.find(item => item.type === "text");
-      throw new Error(text?.text || "翻译服务响应异常");
-    }
-    return result.structuredContent as unknown as Results[K];
+    return host.call<Results[K]>(name, args);
   });
 }
 
@@ -223,11 +217,7 @@ function telemetry(result: PollResult) {
 
 function refinementActions(cid: string, block: Block) {
   return {
-    refine: app.getHostCapabilities()?.message ? async () => {
-      const request = refinementMessage(cid, block);
-      const result = await app.sendMessage(request as Parameters<App["sendMessage"]>[0]);
-      if (result.isError) throw new Error("宿主拒绝了后台精翻请求");
-    } : undefined,
+    refine: host.canRefine() ? () => host.refine(cid, block) : undefined,
     save: async (zh: string) => {
       const result = await call("cot_save_refined", {
         cid, block_id: block.id, rev: block.rev, zh, source_tag: "manual-edit", save_for_finetune: true,
@@ -284,7 +274,7 @@ function syncScroll() {
   if (nearBottom()) {
     byId("latest").hidden = true;
     browse.clear();
-  } else if (settings.autoTranslate && !document.hidden) {
+  } else if (settings.autoTranslate && !panelHidden()) {
     browse.update(visible);
   }
   button("batch").disabled = !manualCandidates(visible).length;
@@ -321,7 +311,7 @@ function draw(reason: "reset" | "older" | "live" | "filter" | "update" = "update
     if (cards.children[index] !== entry.node) cards.insertBefore(entry.node, cards.children[index] ?? null);
   }
   byId("empty").hidden = rows.length > 0;
-  byId("empty").textContent = filter.value.trim() ? "没有匹配的思维链"
+  byId("empty").textContent = needsSelection() ? "请从上方选择一个对话" : filter.value.trim() ? "没有匹配的思维链"
     : timeline.cid ? "等待当前对话产生思维链" : "暂无可用对话";
   button("older").hidden = !timeline.before;
 
@@ -398,9 +388,15 @@ function showSuggestion() {
 function navigate(cid: string | null | undefined, explicit = true) {
   if (!binding.bind(cid, explicit)) return;
   resetNavigation();
+  input("follow").disabled = false;
   input("follow").checked = false;
   showSuggestion();
-  if (filter.value) {
+  if (timeline.cid && timeline.cid !== binding.boundCid) {
+    timeline = emptyTimeline();
+    filter.value = "";
+    showConversation();
+    draw("reset");
+  } else if (filter.value) {
     filter.value = "";
     draw("filter");
   }
@@ -422,8 +418,9 @@ async function poll(): Promise<number> {
   };
   try {
     const result = await call("cot_poll", args);
-    if (route !== navigation || document.hidden || !connected) return 0;
+    if (route !== navigation || panelHidden() || !connected) return 0;
     if (binding.acceptPoll(result.cid, result.suggestedActive, result.hostCid)) {
+      if (timeline.cid === binding.boundCid || !timeline.cid) return 900;
       resetNavigation();
       timeline = emptyTimeline();
       showConversation();
@@ -452,7 +449,7 @@ async function poll(): Promise<number> {
       showConversation();
       nextTitleRefresh = 0;
     }
-    if (timeline.cid && Date.now() >= nextTitleRefresh && !document.hidden) {
+    if (timeline.cid && Date.now() >= nextTitleRefresh && !panelHidden()) {
       nextTitleRefresh = Date.now() + 8000;
       void refreshTitle(timeline.cid).catch(onError);
     }
@@ -468,7 +465,7 @@ async function poll(): Promise<number> {
   }
 }
 
-const loop = new PollLoop(poll, () => document.hidden, onError);
+const loop = new PollLoop(poll, () => panelHidden() || needsSelection(), onError);
 let searchId = 0;
 let searchTimer: number;
 let listCursor: string | null = null;
@@ -559,14 +556,17 @@ stream.addEventListener("pointerdown", event => {
 cards.addEventListener("click", () => suppressScroll = true, { capture: true });
 stream.onscroll = () => {
   if (!suppressScroll && stream.scrollTop < lastScrollTop && !nearBottom() &&
-      settings.autoTranslate && !document.hidden && timeline.cid === binding.boundCid) browse.arm();
+      settings.autoTranslate && !panelHidden() && timeline.cid === binding.boundCid) browse.arm();
   syncScroll();
 };
 function layoutChanged() {
   suppressScroll = true;
   syncScroll();
 }
-window.addEventListener("resize", layoutChanged);
+window.addEventListener("resize", () => {
+  visibilityChanged();
+  layoutChanged();
+});
 const cardLayout = new ResizeObserver(layoutChanged);
 cardLayout.observe(cards);
 button("latest").onclick = () => {
@@ -593,23 +593,15 @@ button("unload").onclick = async () => {
   }
 };
 
-function theme(context?: Partial<McpUiHostContext>) {
-  if (context?.theme) applyDocumentTheme(context.theme);
-  if (context?.styles?.variables) applyHostStyleVariables(context.styles.variables);
-}
-
-app.ontoolinput = ({ arguments: args }) => {
+function toolInput(args?: Record<string, unknown>) {
   launchMode = args?.mode as Mode | undefined;
   navigate(args?.conversation_id as string | undefined);
   syncControls();
   if (timeline.cursor) draw();
-};
-app.ontoolresult = result => {
-  if (result.isError || !result.structuredContent) {
-    notice(result.content.find(item => item.type === "text")?.text || "打开面板失败");
-    return;
-  }
-  const open = result.structuredContent as unknown as OpenResult;
+}
+
+function opened(result: unknown) {
+  const open = result as OpenResult;
   if (!timeline.cursor) {
     settings = { ...settings, ...open.settings };
     revision = open.settings.revision;
@@ -620,16 +612,14 @@ app.ontoolresult = result => {
   const cid = open.cid ?? open.suggestedCid;
   if (open.hostCid && cid === open.hostCid && (binding.explicitBound || binding.followActive)) return;
   navigate(cid, open.bound === true);
-};
-app.onhostcontextchanged = theme;
+}
+
 function deactivate() {
   resetNavigation();
-  if (connected) {
-    // Send immediately, even when the normal tool-call slots are occupied.
-    void app.callServerTool({ name: "cot_poll", arguments: { viewId, active: false } }).catch(() => {});
-  }
+  if (connected && !needsSelection()) host.deactivate();
 }
-app.onteardown = async () => {
+function teardown() {
+  if (tornDown) return;
   deactivate();
   tornDown = true;
   connected = false;
@@ -637,22 +627,33 @@ app.onteardown = async () => {
   cardLayout.disconnect();
   clearTimeout(searchTimer);
   clearTimeout(noticeTimer);
-  return {};
-};
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) deactivate();
+}
+
+let hidden = panelHidden();
+function visibilityChanged() {
+  const next = panelHidden();
+  if (hidden === next || tornDown) return;
+  hidden = next;
+  if (hidden) deactivate();
   loop.visibilityChanged();
-});
+}
+document.addEventListener("visibilitychange", visibilityChanged);
 
 async function start() {
-  await app.connect();
+  const available = await host.connect();
   if (tornDown) return;
-  theme(app.getHostContext());
-  if (!app.getHostCapabilities()?.serverTools) {
+  if (!available) {
     byId("empty").textContent = "宿主未启用服务工具，无法加载思维链";
     return;
   }
   connected = true;
+  if (host.sidecar) {
+    binding.bind(host.conversationId, true);
+    if (needsSelection()) {
+      input("follow").disabled = true;
+      byId("empty").textContent = "请从上方选择一个对话";
+    }
+  }
   loop.start();
 }
 void start().catch(onError);

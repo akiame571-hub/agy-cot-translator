@@ -209,10 +209,13 @@ class _FullIndex:
         if self.tail.prepare(stream):
             self.offsets = {0: 0}
 
-    def resolve(self, stream, pending):
+    def resolve(self, stream, pending, *, one_shot=False):
         line = pending.line
         end = line + 4
-        for number, _ in self.tail.lines(stream, min(2048, max(0, end - self.tail.line_count))):
+        remaining = max(0, end - self.tail.line_count)
+        # Live readers can catch up over several polls. A save-only reader gets
+        # one chance to correlate this block, including deep in a long log.
+        for number, _ in self.tail.lines(stream, remaining if one_shot else min(2048, remaining)):
             if number % 64 == 0:
                 self.offsets[number] = self.tail.committed_offset
         if self.tail.line_count < line - 4:
@@ -281,7 +284,7 @@ class TranscriptReader:
         """Sample the current logical stream, including any unconsumed chunks."""
         return sum(path.stat().st_size for path in _paths(self.logs))
 
-    def poll(self, limit=512):
+    def poll(self, limit=512, *, target_id: str | None = None):
         paths = _paths(self.logs)
         if not paths:
             if self.tail.file_identity is not None:
@@ -304,6 +307,8 @@ class TranscriptReader:
                     occurrence = self._occurrences.get(event, 0)
                     self._occurrences[event] = occurrence + 1
                     identity = _hash("|".join((self.cid, *event, str(occurrence))))
+                    if target_id is not None and identity != target_id:
+                        continue
                     fields = record.get("truncated_fields")
                     truncated = isinstance(fields, (list, dict, str)) and "thinking" in fields
                     block = Block(identity, _hash(thinking), record.get("step_index"), event[1],
@@ -318,13 +323,13 @@ class TranscriptReader:
                     stream.seek(self.tail.committed_offset)
                     self.has_more = stream.readline().endswith(b"\n")
             if self._pending:
-                self._resolve(changes)
+                self._resolve(changes, one_shot=target_id is not None)
         except OSError:
             # The writer may rotate the stream between enumeration and open.
             self.has_more = True
         return list(changes.values())
 
-    def _resolve(self, changes):
+    def _resolve(self, changes, *, one_shot=False):
         path = self.logs / "transcript_full.jsonl"
         if not path.is_file() or self.tail.path == path:
             return
@@ -336,7 +341,7 @@ class TranscriptReader:
             for identity, pending in list(self._pending.items()):
                 if not changed and pending.retry_at > now:
                     continue
-                text = self._full.resolve(stream, pending)
+                text = self._full.resolve(stream, pending, one_shot=one_shot)
                 if text is not None:
                     block = self.blocks[identity]
                     block.en, block.rev = text, _hash(text)
@@ -378,38 +383,71 @@ class ConversationService:
         self.expires = 0
         self.data = None
 
+    @staticmethod
+    def _post(method: str, body: dict, timeout: float) -> dict:
+        import http.client
+
+        address = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").removeprefix("http://")
+        token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+        match = re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})", address)
+        if not token or not match or not 1 <= int(match[1]) <= 65535:
+            raise ConnectionError("Local conversation service unavailable")
+        # Direct connection only. Never forward the CSRF header through a proxy or redirect.
+        conn = http.client.HTTPConnection(address, timeout=timeout)
+        try:
+            conn.request("POST", "/product.v1.ConversationService/" + method,
+                         json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode(),
+                         {"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                          "x-antigravity-csrf-token": token})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise OSError("Conversation service request failed")
+            data = json.loads(response.read(4 * 1024 * 1024))
+            if not isinstance(data, dict):
+                raise ValueError("Invalid conversation service response")
+            return data
+        except (http.client.HTTPException, ValueError, RecursionError) as exc:
+            raise OSError("Invalid conversation service response") from exc
+        finally:
+            conn.close()
+
+    def get_conversation(self, cid: str) -> dict | None:
+        try:
+            return self._post("GetConversation", {"conversationId": cid}, 2.0)
+        except OSError:
+            return None
+
+    def create_conversation(self, prompt_text: str, *, title: str | None = None,
+                            project_id: str | None = None, environment_id: str | None = None,
+                            tags: list[str] | None = None, model: str | None = None) -> dict:
+        body = {"prompt": [{"text": prompt_text}]}
+        for key, value in (("title", title), ("tags", tags), ("model", model)):
+            if value is not None:
+                body[key] = value
+        if isinstance(project_id, str) and project_id.strip() and project_id.strip() != "outside-of-project":
+            body["projectId"] = project_id.strip()
+            if isinstance(environment_id, str) and environment_id.strip():
+                body["environmentId"] = environment_id.strip()
+        # A timeout can mean the conversation was created. Never retry this RPC.
+        return self._post("CreateConversation", body, 5.0)
+
     def get(self):
         """Return None when offline, distinct from an empty successful listing."""
-        address = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-        token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-        if not address or not token:
-            return None
         if time.monotonic() < self.expires:
             return self.data
         self.expires = time.monotonic() + 4
         self.data = None
         try:
-            import http.client
-
-            conn = http.client.HTTPConnection(address.removeprefix("http://"), timeout=0.4)
-            try:
-                conn.request("POST", "/product.v1.ConversationService/ListConversations", b'{"pageSize":100}',
-                             {"Content-Type": "application/json", "x-antigravity-csrf-token": token,
-                              "Connect-Protocol-Version": "1"})
-                response = conn.getresponse()
-                if response.status == 200:
-                    data = json.loads(response.read(4 * 1024 * 1024))
-                    rows = data.get("conversations", [])
-                    if isinstance(rows, dict):
-                        rows = [dict(row, conversationId=cid) for cid, row in rows.items()]
-                    self.data = {}
-                    for row in rows:
-                        cid = row.get("conversationId") or row.get("id")
-                        if cid:
-                            self.data[cid] = row
-            finally:
-                conn.close()
-        except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
+            data = self._post("ListConversations", {"pageSize": 100}, 0.4)
+            rows = data.get("conversations", [])
+            if isinstance(rows, dict):
+                rows = [dict(row, conversationId=cid) for cid, row in rows.items()]
+            self.data = {}
+            for row in rows:
+                cid = row.get("conversationId") or row.get("id")
+                if cid:
+                    self.data[cid] = row
+        except (OSError, ValueError, TypeError, AttributeError):
             self.data = None
         return self.data
 

@@ -62,13 +62,14 @@ try {
   const shell = template
     .replace("<!-- logo -->", () => logo.trim().replace(' xmlns="http://www.w3.org/2000/svg"', ""))
     .replace("<!-- styles -->", () => `<style>${css}</style>`);
-  // Only the SDK's schema IDs, IPv6 validation template and example domain
-  // are inert. Exclude them from the JS check without modifying the bundle.
+  // Keep the SDK's inert schema IDs, IPv6 template and example domain intact
+  // at runtime, using JS slash escapes so the HTML contains no HTTP URLs.
   const inert = /["'](?:https:\/\/json-schema\.org\/draft\/2020-12\/schema|http:\/\/json-schema\.org\/draft-0[47]\/schema#)["']|`http:\/\/\[\$\{[\w$]+\}\]`|`https:\/\/\*\.example\.com`/g;
   const external = /<(?:script\b[^>]*\bsrc|link\b[^>]*\bhref)\s*=/i;
-  const html = shell.replace("<!-- app -->", () => `<script>${js}</script>`);
+  const script = js.replace(inert, literal => literal.replace("://", ":\\/\\/"));
+  const html = shell.replace("<!-- app -->", () => `<script>${script}</script>`);
   if (external.test(html) || /@import\b|url\s*\(/i.test(css) ||
-      /https?:\/\//i.test(shell) || /https?:\/\//i.test(js.replace(inert, ""))) {
+      /https?:\/\//i.test(html)) {
     throw new Error("External reference in panel bundle");
   }
   const bytes = Buffer.byteLength(html);

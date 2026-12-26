@@ -41,6 +41,7 @@ export class PanelBinding {
   }
 
   acceptPoll(cid: string | null, suggestedActive: ActiveConversation | null, hostCid?: string | null): boolean {
+    if (this.explicitBound && !this.followActive && this.boundCid && cid !== this.boundCid) return true;
     if (hostCid && !this.explicitBound && !this.followActive && hostCid !== this.boundCid) {
       this.bind(hostCid, true);
       // Discard a response for the provisional conversation and poll its owner.

@@ -4,6 +4,7 @@
       "command": "${PYTHON}",
       "args": [
         "-B", "-u", "-X", "utf8", "-m", "cot_translator.mcp_server",
+        "--mcp-tools-only",
         "--data-dir", "${PLUGIN_DATA}",
         "--models-dir", "${MODELS_DIR}",
         "--html", "${PLUGIN_ROOT}/dist/panel.html"

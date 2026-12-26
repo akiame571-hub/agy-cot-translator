@@ -75,6 +75,87 @@ async function mountPanel(t, callServerTool) {
   return { ...dom, host, advance };
 }
 
+async function mountSidecar(t, config, viewport = {}) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const dom = panelDom(t);
+  const polls = [];
+  const responses = [];
+  Object.assign(window, viewport, {
+    __ANTIGRAVITY_SIDECAR_CONFIG__: config,
+    sidecar: {
+      async fetch(path, init) {
+        const args = JSON.parse(init.body);
+        if (path === "/api/cot_conversations") {
+          return { json: async () => ({ ok: true, result: { conversations: [{ cid: "picked", title: "Picked" }] } }) };
+        }
+        assert.equal(path, "/api/cot_poll");
+        polls.push({ ...args, keepalive: init.keepalive });
+        const result = args.active ? pollReply(args, responses.shift()).structuredContent : { active: false };
+        return { json: async () => ({ ok: true, result }) };
+      },
+    },
+  });
+  t.mock.method(App.prototype, "connect", () => assert.fail("unexpected MCP session"));
+  await import(`../src/app.ts?test=${encodeURIComponent(t.name)}`);
+  async function advance(ms) {
+    t.mock.timers.tick(ms);
+    await flush();
+  }
+  return { ...dom, polls, responses, advance };
+}
+
+test("prewarmed sidecar waits for a visible viewport and only polls its owning conversation", async t => {
+  const { cards, polls, responses, advance } = await mountSidecar(t, { conversationId: "A" },
+    { innerWidth: 0, innerHeight: 0 });
+  await advance(60000);
+  assert.equal(polls.length, 0);
+  window.innerHeight = 600;
+  window.resize();
+  await advance(900);
+  assert.equal(polls.length, 0);
+  window.innerWidth = 350;
+  window.resize();
+  await advance(0);
+  assert.equal(polls.length, 1);
+  assert.equal(cards.children.length, 4);
+  responses.push({ cid: "E", reset: true, changes: [block(88)] });
+  await advance(900);
+  assert.equal(cards.children.length, 4);
+  assert.equal(cards.children[0].dataset.id, "1");
+  window.innerHeight = 0;
+  window.resize();
+  window.resize();
+  await advance(60000);
+  assert.equal(polls.length, 3);
+  assert.deepEqual(polls.at(-1), { viewId: polls[0].viewId, active: false, keepalive: true });
+  window.innerHeight = 600;
+  window.resize();
+  await advance(0);
+  assert.equal(polls.length, 4);
+  assert.ok(polls.filter(p => p.active).every(p => p.cid === "A" && !p.follow && p.viewId === polls[0].viewId));
+  window.beforeunload();
+  window.pagehide();
+  await advance(60000);
+  assert.equal(polls.length, 5);
+  assert.equal(polls.at(-1).active, false);
+});
+
+test("a sidecar without a CID never guesses a conversation and activates after a pick", async t => {
+  const { get, polls, advance } = await mountSidecar(t, { token: "auth" });
+  await advance(60000);
+  assert.equal(get("empty").textContent, "请从上方选择一个对话");
+  assert.equal(polls.length, 0);
+  get("refresh").onclick();
+  await flush();
+  assert.equal(polls.length, 0);
+  get("choices").children[0].onclick();
+  await advance(0);
+  assert.equal(polls[0].cid, "picked");
+  assert.equal(polls[0].follow, false);
+  assert.equal(get("conversationTitle").textContent, "Picked");
+  window.pagehide();
+});
+
 test("late host metadata drops the stale page, re-polls immediately and respects a dropdown pick", async t => {
   const polls = [];
   let hostCid = null;

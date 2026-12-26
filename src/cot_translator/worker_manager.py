@@ -60,7 +60,11 @@ class WorkerProcess:
         self.cancelled = cancelled
         self.job = self.actual = self.pid = None
         self.responses = queue.Queue()
-        env = os.environ.copy()
+        env = {
+            name: value for name, value in os.environ.items()
+            if not name.upper().startswith("ANTIGRAVITY_")
+            and name.upper() not in {"SIDECAR_TOKEN", "X_SIDECAR_TOKEN"}
+        }
         env["PYTHONPATH"] = os.pathsep.join(
             [str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH", "")]
         )

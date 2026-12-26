@@ -1,10 +1,10 @@
 :root {
   color-scheme: light dark;
-  --bg: var(--color-background-primary, light-dark(#fff, #1c1d20));
+  --bg: var(--color-background-primary, var(--background, light-dark(#fff, #1c1d20)));
   --surface: var(--color-background-secondary, light-dark(#f5f6f9, #25262b));
-  --ink: var(--color-text-primary, light-dark(#202331, #eceef4));
+  --ink: var(--color-text-primary, var(--foreground, light-dark(#202331, #eceef4)));
   --muted: var(--color-text-secondary, light-dark(#62697b, #adb2c0));
-  --line: var(--color-border-tertiary, light-dark(#e2e5eb, #383a42));
+  --line: var(--color-border-tertiary, var(--border, light-dark(#e2e5eb, #383a42)));
   --accent: light-dark(#4854c7, #adb6ff);
   --positive: light-dark(#13775d, #68d9b1);
   --warning: light-dark(#925600, #efb960);
