@@ -127,13 +127,34 @@ def test_auth_origin_host_and_static_shell(server, options, capsys):
         assert request(server, "/", headers={"Host": host}, method="GET")[0] == 403
     for origin in ("null", "http://127.0.0.1:3000", "http://localhost:40", "http://[::1]:8080",
                    "https://127.0.0.1:3000", "https://localhost", "https://[::1]:8080",
-                   "plugin://cot-translator", "vscode-webview://frame-1"):
+                   "http://cot-translator.localhost:5387", "https://pane.cot-translator.localhost",
+                   "plugin://cot-translator", "plugin://cot-translator:5387", "vscode-webview://frame-1"):
         assert request(server, api, headers={"Origin": origin})[0] == 200
     for origin in ("https://attacker.invalid", "http://localhost.invalid", "http://localhost@attacker",
-                   "http://127.0.0.1:80/a", "http://[::1]:0"):
+                   "http://127.0.0.1:80/a", "http://[::1]:0", "https://evil.example",
+                   "https://pane.localhost.evil.com", "https://pane.localhost:65536",
+                   "plugin://cot-translator:0", "plugin://cot-translator/path", "vscode-webview://pane/path"):
         assert request(server, api, headers={"Origin": origin})[0] == 403
     captured = capsys.readouterr()
     assert not captured.err and "do-not-log" not in captured.out and TOKEN not in captured.out
+
+
+def test_gateway_forwarded_hosts_for_panel_and_api(server, options):
+    for host in ("localhost:5387", "127.0.0.1:9999", "[::1]:5387", "localhost", "127.0.0.1", "[::1]",
+                 "cot-translator", "cot-translator.localhost:5387", "pane.cot-translator.localhost",
+                 "plugin_1:1", "cot-translator.sidecar", "pane.local:65535", "cot-translator.internal:5387"):
+        headers = {"Host": host}
+        assert request(server, "/panel.html", headers=headers, token=None, method="GET") == (
+            200, options.html.read_bytes())
+        assert request(server, "/api/cot_conversations", headers=headers)[0] == 200
+    for host in ("evil.example:5387", "evil.com:8080", "127.0.0.1.evil.com", "localhost:65536",
+                 "plugin:0", "pane.localhost:", "pane..localhost", "localhost@evil.com", "", "a,b"):
+        assert request(server, "/panel.html", headers={"Host": host}, method="GET")[0] == 403
+        assert request(server, "/api/cot_conversations", headers={"Host": host})[0] == 403
+    duplicate = {"Host": "localhost:5387", "host": "cot-translator"}
+    assert request(server, "/panel.html", headers=duplicate, method="GET")[0] == 403
+    assert request(server, "/api/cot_conversations", headers=duplicate)[0] == 403
+    assert request(server, "/api/cot_conversations", headers={"Host": "cot-translator"}, token=None)[0] == 401
 
 
 def test_http_validation_errors_and_revision_conflicts(server, monkeypatch):

@@ -26,6 +26,7 @@ test("the owning frame wins over preload, SDK and location, field by field", () 
   win.location.search = "?ordinary=field";
   assert.equal(detectSidecar(win), null);
   assert.equal(detectSidecar({}), null);
+  assert.ok(detectSidecar({ location: new URL("plugin://cot-translator/panel.html") }));
   for (const protocol of ["plugin:", "http:", "https:"]) {
     for (const hostname of ["127.0.0.1", "localhost", "[::1]"]) {
       assert.ok(detectSidecar({ location: { protocol, hostname } }));
@@ -34,10 +35,34 @@ test("the owning frame wins over preload, SDK and location, field by field", () 
   assert.equal(detectSidecar({ location: { protocol: "https:", hostname: "localhost.invalid" } }), null);
 });
 
+test("plain and SDK fetch resolve APIs beside the panel under gateway and plugin paths", async t => {
+  const requests = [];
+  async function capture(path, init) {
+    requests.push([new URL(path, window.location.href).href, init.headers["X-Sidecar-Token"]]);
+    return { json: async () => ({ ok: true, result: {} }) };
+  }
+  t.mock.method(globalThis, "fetch", capture);
+  t.after(() => { delete globalThis.window; });
+  for (const [panel, api] of [
+    ["http://localhost:5387/panel.html", "http://localhost:5387/api/cot_poll"],
+    ["https://127.0.0.1:9999/sidecar/cot-translator/panel.html", "https://127.0.0.1:9999/sidecar/cot-translator/api/cot_poll"],
+    ["plugin://cot-translator/panel.html", "plugin://cot-translator/api/cot_poll"],
+    ["plugin://gateway/cot-translator/panel.html", "plugin://gateway/cot-translator/api/cot_poll"],
+  ]) {
+    for (const sidecar of [undefined, { fetch: capture }]) {
+      globalThis.window = { location: new URL(panel + "?token=auth&conversationId=A"), sidecar };
+      const host = createHost("one", {});
+      await host.call("cot_poll", { viewId: "one", cid: "A" });
+      assert.deepEqual(requests.pop(), [api, "auth"]);
+    }
+  }
+});
+
 test("native SDK receives a revision-only refine request, theme variables and keepalive deactivation", async t => {
   const requests = [];
   const applied = {};
   globalThis.window = {
+    location: { protocol: "blob:" },
     __ANTIGRAVITY_SIDECAR_CONFIG__: { token: "secret", conversationId: "A" },
     sidecar: {
       async fetch(url, init) {

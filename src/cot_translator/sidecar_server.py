@@ -26,18 +26,29 @@ TOOLS = {"cot_poll", "cot_conversations", "cot_translate", "cot_save_refined", "
          "cot_unload", "cot_refine"}
 MAX_BODY = 512 * 1024
 MAX_DRAIN = 64 * 1024
-LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
 SECURITY_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                     "X-Content-Type-Options": "nosniff"}
+
+
+def _host_allowed(host: str) -> bool:
+    # The desktop gateway forwards its own authority, including its listening port.
+    match = re.fullmatch(
+        r"(?:127\.0\.0\.1|\[::1\]|[a-z0-9_-]+|(?:[a-z0-9_-]+\.)+(?:localhost|sidecar|local|internal))"
+        r"(?::([0-9]{1,5}))?", host, re.ASCII | re.IGNORECASE,
+    )
+    return bool(match and (match[1] is None or 1 <= int(match[1]) <= 65535))
 
 
 def _origin_allowed(origin):
     if origin is None or origin == "null":
         return True
-    if re.fullmatch(r"(?:plugin|vscode-webview)://[a-zA-Z0-9._-]+", origin):
+    if re.fullmatch(r"vscode-webview://[a-zA-Z0-9._-]+", origin):
         return True
-    match = re.fullmatch(r"https?://(localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?", origin)
-    return bool(match and (match[2] is None or 1 <= int(match[2]) <= 65535))
+    match = re.fullmatch(
+        r"(?:https?://(?:(?:[a-z0-9-]+\.)*localhost|127\.0\.0\.1|\[::1\])|plugin://[a-z0-9._-]+)"
+        r"(?::([0-9]{1,5}))?", origin, re.ASCII | re.IGNORECASE,
+    )
+    return bool(match and (match[1] is None or 1 <= int(match[1]) <= 65535))
 
 
 class AppOwner:
@@ -147,7 +158,6 @@ class SidecarServer(ThreadingHTTPServer):
             raise ValueError("A Sidecar UI token is required")
         self.token = token.encode()
         self.panel = args.html.read_bytes()
-        self.hosts = {f"{host}:{args.port}" for host in LOOPBACK}
         self.slots = threading.BoundedSemaphore(16)
         self.refinements = {}
         self.refine_lock = threading.Lock()
@@ -245,7 +255,7 @@ class SidecarHandler(BaseHTTPRequestHandler):
 
     def _valid_host(self):
         hosts = self.headers.get_all("Host", [])
-        return len(hosts) == 1 and hosts[0].lower() in self.server.hosts
+        return len(hosts) == 1 and _host_allowed(hosts[0])
 
     def _body_length(self):
         lengths = self.headers.get_all("Content-Length", [])

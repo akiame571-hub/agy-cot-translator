@@ -38,8 +38,9 @@ export function detectSidecar(win: Window): Bootstrap | null {
   const search = win.__ANTIGRAVITY_SIDECAR_SEARCH__;
   const injected = new URLSearchParams(typeof search === "string" ? search : "");
   const url = new URLSearchParams(win.location?.search);
-  const local = ["http:", "https:", "plugin:"].includes(win.location?.protocol)
-    && ["localhost", "127.0.0.1", "[::1]"].includes(win.location?.hostname);
+  const local = win.location?.protocol === "plugin:" ||
+    (["http:", "https:"].includes(win.location?.protocol)
+      && ["localhost", "127.0.0.1", "[::1]"].includes(win.location?.hostname));
   if (!config && !search && !win.sidecar && !url.has("token") && !url.has("conversationId") && !local) {
     return null;
   }
@@ -57,8 +58,10 @@ export function panelHidden() {
 }
 
 function sidecarHost(viewId: string, events: Events, config: Bootstrap): Host {
+  // Keep the gateway's mount path. Blob frames use the host's root-relative bridge.
+  const apiBase = ["http:", "https:", "plugin:"].includes(window.location?.protocol) ? "api/" : "/api/";
   async function call<T>(name: string, args: Record<string, unknown>, keepalive = false): Promise<T> {
-    const url = "/api/" + name;
+    const url = apiBase + name;
     const init: RequestInit = {
       method: "POST", keepalive,
       headers: { "Content-Type": "application/json", ...(config.token ? { "X-Sidecar-Token": config.token } : {}) },
